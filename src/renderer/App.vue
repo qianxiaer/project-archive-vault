@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef } from 'vue'
 import type {
   AppSettings,
   DashboardData,
   ProjectFilter,
   ProjectRecord,
   ProjectStats,
-  ProjectStatus
+  ProjectStatus,
+  UpdateState
 } from '../shared/types'
 import ConfirmModal from './components/ConfirmModal.vue'
 import DashboardView from './components/DashboardView.vue'
@@ -31,13 +32,16 @@ const filter = reactive<ProjectFilter>({
 const viewMode = ref<'dashboard' | 'workspace'>('dashboard')
 const dashboardData = ref<DashboardData | null>(null)
 const dashboardLoading = ref(false)
-const projects = ref<ProjectRecord[]>([])
+const projects = shallowRef<ProjectRecord[]>([])
 const selectedId = ref<string | null>(null)
 const selectedProject = ref<ProjectRecord | null>(null)
 const loading = ref(false)
 const focusMode = ref(false)
 const showSettings = ref(false)
 const settings = ref<AppSettings | null>(null)
+const updateState = ref<UpdateState | null>(null)
+let notifiedUpdateVersion = ''
+let stopUpdateListener: (() => void) | null = null
 
 const stats = ref<ProjectStats>({
   all: 0,
@@ -79,6 +83,19 @@ async function refreshDashboard(): Promise<void> {
   }
 }
 
+async function loadSelectedDetail(id: string | null): Promise<void> {
+  if (!id) {
+    selectedId.value = null
+    selectedProject.value = null
+    return
+  }
+  selectedId.value = id
+  const detail = await window.vaultApi.getProject(id)
+  if (selectedId.value === id) {
+    selectedProject.value = detail
+  }
+}
+
 async function loadAll(preferredId?: string | null): Promise<void> {
   loading.value = true
   try {
@@ -93,16 +110,8 @@ async function loadAll(preferredId?: string | null): Promise<void> {
 
     const targetId = preferredId !== undefined ? preferredId : selectedId.value
     const matched = targetId ? list.find((p) => p.id === targetId) : undefined
-    if (matched) {
-      selectedId.value = matched.id
-      selectedProject.value = matched
-    } else if (list.length > 0) {
-      selectedId.value = list[0].id
-      selectedProject.value = list[0]
-    } else {
-      selectedId.value = null
-      selectedProject.value = null
-    }
+    const nextId = matched ? matched.id : list[0]?.id ?? null
+    await loadSelectedDetail(nextId)
   } finally {
     loading.value = false
   }
@@ -176,16 +185,9 @@ function onSortByChange(sortBy: 'updatedAt' | 'createdAt' | 'name'): void {
 }
 
 async function selectProject(id: string): Promise<void> {
-  if (selectedId.value === id) return
+  if (selectedId.value === id && selectedProject.value?.id === id) return
   await projectDetailRef.value?.flushSave()
-  const found = projects.value.find((p) => p.id === id)
-  if (found) {
-    selectedId.value = id
-    selectedProject.value = found
-  } else {
-    selectedId.value = id
-    selectedProject.value = await window.vaultApi.getProject(id)
-  }
+  await loadSelectedDetail(id)
 }
 
 async function createProject(): Promise<void> {
@@ -207,9 +209,12 @@ async function createProject(): Promise<void> {
 }
 
 async function onProjectSaved(updated: ProjectRecord): Promise<void> {
+  const lightItem: ProjectRecord = { ...updated, notesHtml: '', notesText: '' }
   const idx = projects.value.findIndex((p) => p.id === updated.id)
   if (idx >= 0) {
-    projects.value[idx] = updated
+    const next = projects.value.slice()
+    next[idx] = lightItem
+    projects.value = next
   }
   if (selectedProject.value?.id === updated.id) {
     selectedProject.value = updated
@@ -294,6 +299,9 @@ function handleGlobalKeydown(e: KeyboardEvent): void {
     if (focusMode.value) focusMode.value = false
     if (viewMode.value !== 'workspace') {
       viewMode.value = 'workspace'
+      if (projects.value.length === 0) {
+        void loadAll()
+      }
       void nextTick(() => {
         projectListRef.value?.focusSearch()
       })
@@ -313,15 +321,36 @@ function handleBeforeUnload(): void {
 }
 
 onMounted(async () => {
-  const loadedSettings = await window.vaultApi.getSettings()
+  const [loadedSettings, initialUpdate] = await Promise.all([
+    window.vaultApi.getSettings(),
+    window.vaultApi.getUpdateState()
+  ])
   settings.value = loadedSettings
+  updateState.value = initialUpdate
   initTheme(loadedSettings.theme)
-  await loadAll()
+
+  stopUpdateListener = window.vaultApi.onUpdateState((next) => {
+    updateState.value = next
+    if (next.status === 'available' && next.latestVersion && notifiedUpdateVersion !== next.latestVersion) {
+      notifiedUpdateVersion = next.latestVersion
+      showToast(`发现新版本 v${next.latestVersion}，可在设置中查看或更新`, 'info', 4500)
+    }
+  })
+
+  // 默认首屏为数据总览大屏，仅加载统计与大屏聚合数据，进入工作台后再按需拉取项目列表
+  const [st, dash] = await Promise.all([
+    window.vaultApi.getStats(),
+    window.vaultApi.getDashboardData()
+  ])
+  stats.value = st
+  dashboardData.value = dash
+
   window.addEventListener('keydown', handleGlobalKeydown)
   window.addEventListener('beforeunload', handleBeforeUnload)
 })
 
 onBeforeUnmount(() => {
+  stopUpdateListener?.()
   window.removeEventListener('keydown', handleGlobalKeydown)
   window.removeEventListener('beforeunload', handleBeforeUnload)
 })
@@ -400,6 +429,7 @@ onBeforeUnmount(() => {
       :visible="showSettings"
       :settings="settings"
       :theme-mode="themeMode"
+      :update-state="updateState"
       @close="showSettings = false"
       @change-theme="setTheme"
       @settings-updated="settings = $event"

@@ -267,13 +267,71 @@ try {
     assert.ok(dash.totalWords > 0, '累计字数应大于 0')
     assert.equal(dash.todoDone, 1)
     assert.equal(dash.todoPending, 1)
+
+    // 10. 验证 listProjects 保留全文检索能力且剥离正文、getProject 按需返回完整正文
+    const searchedList = dbMod.VaultDatabase.prototype.listProjects.call(vaultDb, {
+      scope: 'all',
+      keyword: 'Docker'
+    })
+    assert.equal(searchedList.length, 1, 'listProjects 应能通过富文本纯文本命中目标档案')
+    assert.equal(searchedList[0].notesHtml, '', 'listProjects 返回项应剥离 notesHtml 以降低内存')
+    assert.equal(searchedList[0].notesText, '', 'listProjects 返回项应剥离 notesText 以降低内存')
+    const fullItem = vaultDb.getProject(searchedList[0].id)
+    assert.ok(fullItem && fullItem.notesHtml.includes('Docker'), 'getProject 应按需返回完整富文本正文')
+
     vaultDb.close()
   } finally {
     fs.rmSync(dbModOut, { force: true })
   }
 
+  // 11. 验证 1024x1024 高清图标尺寸（满足 macOS DMG 要求）
+  const iconPng = fs.readFileSync(path.resolve(projectRoot, 'build/icon.png'))
+  const iconWidth = iconPng.readUInt32BE(16)
+  const iconHeight = iconPng.readUInt32BE(20)
+  assert.equal(iconWidth, 1024, 'build/icon.png 宽度必须为 1024')
+  assert.equal(iconHeight, 1024, 'build/icon.png 高度必须为 1024')
+
+  // 12. 验证 CHANGELOG.md 更新日志提取脚本
+  const notesMod = await import(
+    pathToFileURL(path.resolve(projectRoot, 'scripts/extract-release-notes.mjs')).toString()
+  )
+  const extractedNotes = notesMod.buildReleaseNotes('v1.0.0')
+  assert.ok(extractedNotes.includes('## 项目档案库 v1.0.0'), '发布说明必须包含版本标题')
+  assert.ok(extractedNotes.includes('### 主要更新'), '发布说明必须包含主要更新章节')
+
+  // 13. 验证客户端更新服务版本号比较逻辑
+  const updaterOut = path.join(tempDir, 'updater-test.mjs')
+  await esbuild({
+    entryPoints: [path.resolve(projectRoot, 'src/main/services/updater.ts')],
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    outfile: updaterOut,
+    plugins: [
+      {
+        name: 'stub-electron',
+        setup(build) {
+          build.onResolve({ filter: /^(electron|electron-updater)$/ }, (args) => ({
+            path: args.path,
+            namespace: 'stub'
+          }))
+          build.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
+            contents:
+              'export const app = { isPackaged: false, getVersion: () => "1.0.0" }; export const shell = {}; export const autoUpdater = {};',
+            loader: 'js'
+          }))
+        }
+      }
+    ]
+  })
+  const updaterMod = await import(pathToFileURL(updaterOut).toString())
+  assert.equal(updaterMod.compareSemver('1.0.1', '1.0.0'), 1)
+  assert.equal(updaterMod.compareSemver('v1.0.0', '1.0.0'), 0)
+  assert.equal(updaterMod.compareSemver('1.10.0', '1.2.0'), 1)
+  assert.equal(updaterMod.compareSemver('1.0.0-beta.1', '1.0.0'), -1)
+
   console.log(
-    'CORE_VERIFY_PASSED: build artifacts, sql.js WASM, CRUD/search, soft-delete, ZIP backup, and AI HTML helpers verified.'
+    'CORE_VERIFY_PASSED: build artifacts, sql.js WASM, CRUD/search, soft-delete, ZIP backup, AI HTML helpers, memory slimming, icon, changelog, and updater verified.'
   )
 } finally {
   fs.rmSync(tempDir, { recursive: true, force: true })

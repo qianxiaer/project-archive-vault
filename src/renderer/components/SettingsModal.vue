@@ -1,25 +1,29 @@
 <script setup lang="ts">
 import { reactive, ref, watch } from 'vue'
 import {
+  ArrowUpCircle,
   CheckCircle2,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
   FolderCog,
   FolderOpen,
   KeyRound,
   Loader2,
+  RefreshCw,
   Sparkles,
   Upload,
   X,
   XCircle
 } from 'lucide-vue-next'
-import type { AppSettings, ThemeMode } from '../../shared/types'
+import type { AppSettings, ThemeMode, UpdateState } from '../../shared/types'
 
 const props = defineProps<{
   visible: boolean
   settings: AppSettings | null
   themeMode: ThemeMode
+  updateState: UpdateState | null
 }>()
 
 const emit = defineEmits<{
@@ -117,6 +121,45 @@ async function openDataDir(): Promise<void> {
   if (!res.ok) {
     emit('notify', { message: res.message || '打开目录失败', type: 'error' })
   }
+}
+
+const updateActionBusy = ref(false)
+
+async function checkUpdates(): Promise<void> {
+  updateActionBusy.value = true
+  try {
+    const res = await window.vaultApi.checkForUpdates()
+    if (!res.ok && res.message) {
+      emit('notify', { message: res.message, type: 'error' })
+    } else if (res.data?.status === 'not-available') {
+      emit('notify', { message: '当前已是最新版本', type: 'success' })
+    }
+  } finally {
+    updateActionBusy.value = false
+  }
+}
+
+async function startDownloadUpdate(): Promise<void> {
+  updateActionBusy.value = true
+  try {
+    const res = await window.vaultApi.downloadUpdate()
+    if (!res.ok && res.message) {
+      emit('notify', { message: res.message, type: 'error' })
+    }
+  } finally {
+    updateActionBusy.value = false
+  }
+}
+
+async function restartAndInstallUpdate(): Promise<void> {
+  const res = await window.vaultApi.installUpdate()
+  if (!res.ok && res.message) {
+    emit('notify', { message: res.message, type: 'error' })
+  }
+}
+
+async function openUpdateReleasePage(): Promise<void> {
+  await window.vaultApi.openReleasePage(props.updateState?.releaseUrl)
 }
 
 async function pickNewDataDir(): Promise<void> {
@@ -455,6 +498,141 @@ function handleImportBackup(): void {
               >
                 <span>{{ aiSaving ? '保存中...' : '保存 AI 配置' }}</span>
               </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 版本与更新 -->
+        <section class="space-y-3">
+          <div class="flex items-center justify-between">
+            <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-400">
+              版本与更新
+            </h3>
+            <span class="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+              v{{ updateState?.currentVersion || '1.0.0' }}
+              <template v-if="updateState?.isPortable">（便携版）</template>
+              <template v-else-if="updateState?.platform === 'darwin'">（macOS）</template>
+            </span>
+          </div>
+
+          <div
+            class="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700 space-y-2.5"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <div class="text-xs text-slate-600 dark:text-slate-300 min-w-0">
+                <span v-if="!updateState || updateState.status === 'idle'">
+                  点击右侧按钮可检查 GitHub 最新版本。
+                </span>
+                <span v-else-if="updateState.status === 'checking'" class="inline-flex items-center gap-1.5">
+                  <Loader2 class="w-3.5 h-3.5 animate-spin text-indigo-500" />
+                  <span>{{ updateState.message || '正在检查更新...' }}</span>
+                </span>
+                <span
+                  v-else-if="updateState.status === 'not-available'"
+                  class="inline-flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400"
+                >
+                  <CheckCircle2 class="w-3.5 h-3.5" />
+                  <span>{{ updateState.message || '当前已是最新版本' }}</span>
+                </span>
+                <span
+                  v-else-if="updateState.status === 'available'"
+                  class="inline-flex items-center gap-1.5 font-medium text-indigo-600 dark:text-indigo-400"
+                >
+                  <ArrowUpCircle class="w-3.5 h-3.5" />
+                  <span>{{ updateState.message }}</span>
+                </span>
+                <span
+                  v-else-if="updateState.status === 'downloading'"
+                  class="inline-flex items-center gap-1.5 text-indigo-600 dark:text-indigo-400"
+                >
+                  <Loader2 class="w-3.5 h-3.5 animate-spin" />
+                  <span>{{ updateState.message }}</span>
+                </span>
+                <span
+                  v-else-if="updateState.status === 'downloaded'"
+                  class="inline-flex items-center gap-1.5 font-medium text-emerald-600 dark:text-emerald-400"
+                >
+                  <CheckCircle2 class="w-3.5 h-3.5" />
+                  <span>{{ updateState.message }}</span>
+                </span>
+                <span
+                  v-else
+                  class="inline-flex items-center gap-1.5 text-rose-600 dark:text-rose-400 break-all"
+                >
+                  <XCircle class="w-3.5 h-3.5 shrink-0" />
+                  <span>{{ updateState.message || '检查更新失败' }}</span>
+                </span>
+              </div>
+
+              <div class="flex items-center gap-2 shrink-0">
+                <button
+                  v-if="updateState?.status === 'available' && updateState.canAutoInstall"
+                  type="button"
+                  :disabled="updateActionBusy"
+                  class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium disabled:opacity-50"
+                  @click="startDownloadUpdate"
+                >
+                  <Download class="w-3.5 h-3.5" />
+                  <span>下载差分更新</span>
+                </button>
+                <button
+                  v-else-if="updateState?.status === 'available'"
+                  type="button"
+                  class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium"
+                  @click="openUpdateReleasePage"
+                >
+                  <ExternalLink class="w-3.5 h-3.5" />
+                  <span>前往下载新版</span>
+                </button>
+                <button
+                  v-else-if="updateState?.status === 'downloaded'"
+                  type="button"
+                  class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium"
+                  @click="restartAndInstallUpdate"
+                >
+                  <RefreshCw class="w-3.5 h-3.5" />
+                  <span>立即重启并更新</span>
+                </button>
+
+                <button
+                  type="button"
+                  :disabled="
+                    updateActionBusy ||
+                    updateState?.status === 'checking' ||
+                    updateState?.status === 'downloading'
+                  "
+                  class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+                  @click="checkUpdates"
+                >
+                  <RefreshCw
+                    class="w-3.5 h-3.5"
+                    :class="updateState?.status === 'checking' ? 'animate-spin' : ''"
+                  />
+                  <span>检查更新</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- 下载进度条 -->
+            <div
+              v-if="updateState?.status === 'downloading'"
+              class="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden"
+            >
+              <div
+                class="h-full bg-indigo-600 transition-all duration-200"
+                :style="{ width: `${updateState.progress}%` }"
+              />
+            </div>
+
+            <!-- 新版更新日志预览 -->
+            <div
+              v-if="
+                (updateState?.status === 'available' || updateState?.status === 'downloaded') &&
+                updateState.releaseNotes
+              "
+              class="max-h-36 overflow-y-auto rounded-lg bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-700 p-2.5 text-[11px] leading-relaxed text-slate-600 dark:text-slate-300 whitespace-pre-wrap"
+            >
+              {{ updateState.releaseNotes }}
             </div>
           </div>
         </section>

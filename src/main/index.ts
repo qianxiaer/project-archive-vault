@@ -7,6 +7,13 @@ import { AiService } from './services/ai'
 import { resolveVaultAssetFilePath } from './services/assets'
 import { ConfigService } from './services/config'
 import { VaultDatabase } from './services/database'
+import { AppUpdaterService } from './services/updater'
+
+// 轻量化启动配置：关闭独立 GPU 进程并限制缓存与 V8 堆上限，显著降低 Electron 常驻内存
+app.disableHardwareAcceleration()
+app.commandLine.appendSwitch('disable-http-cache')
+app.commandLine.appendSwitch('disk-cache-size', String(16 * 1024 * 1024))
+app.commandLine.appendSwitch('js-flags', '--max-old-space-size=256')
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -48,6 +55,7 @@ function resolveAppIconPath(): string | undefined {
 
 let mainWindow: BrowserWindow | null = null
 let vaultDb: VaultDatabase | null = null
+let updaterService: AppUpdaterService | null = null
 
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) {
@@ -69,6 +77,7 @@ if (!gotLock) {
 
       const configService = new ConfigService()
       const aiService = new AiService()
+      updaterService = new AppUpdaterService(() => mainWindow)
       const wasmPath = resolveWasmPath()
       vaultDb = new VaultDatabase(configService.getDataDir(), wasmPath)
       await vaultDb.init()
@@ -86,10 +95,12 @@ if (!gotLock) {
         configService,
         vaultDb,
         aiService,
+        updaterService,
         wasmPath
       })
 
       createMainWindow()
+      updaterService.scheduleStartupCheck()
 
       app.on('activate', () => {
         if (BrowserWindow.getAllWindows().length === 0) {
@@ -104,6 +115,7 @@ if (!gotLock) {
   })
 
   app.on('before-quit', () => {
+    updaterService?.dispose()
     vaultDb?.close()
   })
 
@@ -129,7 +141,8 @@ function createMainWindow(): void {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: false,
+      spellcheck: false
     }
   })
 
@@ -164,6 +177,10 @@ function createMainWindow(): void {
       shell.openExternal(url)
     }
     return { action: 'deny' }
+  })
+
+  mainWindow.on('minimize', () => {
+    void mainWindow?.webContents.session.clearCache()
   })
 
   mainWindow.on('closed', () => {

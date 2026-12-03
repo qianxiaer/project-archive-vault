@@ -8,6 +8,7 @@ import type {
   ProjectUpdateInput,
   SaveImageInput,
   ThemeMode,
+  UpdateState,
   VaultApi
 } from '../shared/types'
 
@@ -56,6 +57,22 @@ const vaultApi: VaultApi = {
     ipcRenderer.on('ai:progress', handler)
     return () => {
       ipcRenderer.removeListener('ai:progress', handler)
+    }
+  },
+
+  getUpdateState: () => ipcRenderer.invoke('updater:getState'),
+  checkForUpdates: () => ipcRenderer.invoke('updater:check'),
+  downloadUpdate: () => ipcRenderer.invoke('updater:download'),
+  installUpdate: () => ipcRenderer.invoke('updater:install'),
+  openReleasePage: (targetUrl?: string) =>
+    ipcRenderer.invoke('updater:openReleasePage', targetUrl),
+  onUpdateState: (listener: (state: UpdateState) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, state: UpdateState): void => {
+      listener(state)
+    }
+    ipcRenderer.on('updater:state', handler)
+    return () => {
+      ipcRenderer.removeListener('updater:state', handler)
     }
   }
 }

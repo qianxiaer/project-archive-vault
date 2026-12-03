@@ -1,6 +1,11 @@
 appId: com.antigravity.project-archive-vault
 productName: 项目档案库
-copyright: Copyright © 2026 Antigravity
+copyright: Copyright © 2026 csh
+publish:
+  provider: github
+  owner: qianxiaer
+  repo: project-archive-vault
+  releaseType: draft
 directories:
   buildResources: build
   output: release
@@ -27,11 +32,26 @@ win:
       arch:
         - x64
 portable:
-  artifactName: 项目档案库-便携版-${version}.exe
+  artifactName: ProjectArchiveVault-Portable-${version}.exe
 nsis:
-  artifactName: 项目档案库-安装包-${version}.exe
+  artifactName: ProjectArchiveVault-Setup-${version}.exe
   oneClick: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: 项目档案库
+mac:
+  icon: build/icon.png
+  category: public.app-category.productivity
+  identity: null
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+dmg:
+  artifactName: ProjectArchiveVault-${version}-${arch}.dmg

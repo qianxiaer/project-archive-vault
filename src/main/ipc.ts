@@ -20,6 +20,7 @@ import {
 } from './services/backup'
 import type { ConfigService } from './services/config'
 import type { VaultDatabase } from './services/database'
+import type { AppUpdaterService } from './services/updater'
 import {
   checkLocationPath,
   openTargetLocation,
@@ -36,9 +37,10 @@ export function registerIpcHandlers(deps: {
   configService: ConfigService
   vaultDb: VaultDatabase
   aiService: AiService
+  updaterService: AppUpdaterService
   wasmPath: string
 }): void {
-  const { getWindow, configService, vaultDb, aiService, wasmPath } = deps
+  const { getWindow, configService, vaultDb, aiService, updaterService, wasmPath } = deps
 
   ipcMain.handle('projects:list', (_e, filter: ProjectFilter) => vaultDb.listProjects(filter))
   ipcMain.handle('projects:get', (_e, id: string) => vaultDb.getProject(id))
@@ -194,4 +196,12 @@ export function registerIpcHandlers(deps: {
   ipcMain.handle('ai:cancel', (_e, requestId: string) => {
     aiService.cancel(requestId)
   })
+
+  ipcMain.handle('updater:getState', () => updaterService.getState())
+  ipcMain.handle('updater:check', () => updaterService.checkForUpdates(false))
+  ipcMain.handle('updater:download', () => updaterService.downloadUpdate())
+  ipcMain.handle('updater:install', () => updaterService.installUpdate())
+  ipcMain.handle('updater:openReleasePage', (_e, targetUrl?: string) =>
+    updaterService.openReleasePage(targetUrl)
+  )
 }

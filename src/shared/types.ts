@@ -203,6 +203,31 @@ export interface DashboardData {
   incompleteProjects: DashboardIncompleteProject[]
 }
 
+export type UpdateStatusKind =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'not-available'
+  | 'downloading'
+  | 'downloaded'
+  | 'error'
+
+export interface UpdateState {
+  status: UpdateStatusKind
+  currentVersion: string
+  latestVersion: string
+  releaseNotes: string
+  releaseUrl: string
+  progress: number
+  transferred: number
+  total: number
+  bytesPerSecond: number
+  canAutoInstall: boolean
+  isPortable: boolean
+  platform: string
+  message: string
+}
+
 export interface VaultApi {
   listProjects: (filter: ProjectFilter) => Promise<ProjectRecord[]>
   getProject: (id: string) => Promise<ProjectRecord | null>
@@ -239,4 +264,11 @@ export interface VaultApi {
   optimizeRichText: (input: AiOptimizeInput) => Promise<ActionResult<AiOptimizeResult>>
   cancelAiOptimize: (requestId: string) => Promise<void>
   onAiProgress: (listener: (progress: AiStreamProgress) => void) => () => void
+
+  getUpdateState: () => Promise<UpdateState>
+  checkForUpdates: () => Promise<ActionResult<UpdateState>>
+  downloadUpdate: () => Promise<ActionResult<UpdateState>>
+  installUpdate: () => Promise<ActionResult>
+  openReleasePage: (targetUrl?: string) => Promise<ActionResult>
+  onUpdateState: (listener: (state: UpdateState) => void) => () => void
 }

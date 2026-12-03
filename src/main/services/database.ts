@@ -385,28 +385,35 @@ export class VaultDatabase {
       .split(/\s+/)
       .filter(Boolean)
 
-    return items.filter((item) => {
-      if (tagFilter && !item.tags.includes(tagFilter)) {
-        return false
-      }
-      if (keywords.length > 0) {
-        const haystack = [
-          item.name,
-          item.description,
-          item.location,
-          item.tags.join(' '),
-          item.extraLinks.map((l) => `${l.label} ${l.url}`).join(' '),
-          item.notesText
-        ]
-          .join('\n')
-          .toLowerCase()
-
-        for (const kw of keywords) {
-          if (!haystack.includes(kw)) return false
+    return items
+      .filter((item) => {
+        if (tagFilter && !item.tags.includes(tagFilter)) {
+          return false
         }
-      }
-      return true
-    })
+        if (keywords.length > 0) {
+          const haystack = [
+            item.name,
+            item.description,
+            item.location,
+            item.tags.join(' '),
+            item.extraLinks.map((l) => `${l.label} ${l.url}`).join(' '),
+            item.notesText
+          ]
+            .join('\n')
+            .toLowerCase()
+
+          for (const kw of keywords) {
+            if (!haystack.includes(kw)) return false
+          }
+        }
+        return true
+      })
+      // 列表视图不展示富文本正文，返回前剥离以节省 IPC 传输与渲染进程常驻内存（详情由 getProject 按需加载）
+      .map((item) => ({
+        ...item,
+        notesHtml: '',
+        notesText: ''
+      }))
   }
 
   getProject(id: string): ProjectRecord | null {
