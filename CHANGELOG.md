@@ -1,5 +1,21 @@
 # 更新日志
 
+## v2.0.0
+
+### 主要更新
+
+- **底层架构全面升级为 Rust + Tauri 2（体积与内存数量级瘦身）**：
+  - 移除 Electron 与 `sql.js` 运行时，桌面壳体与核心后端全部采用原生 Rust（`Tauri 2` + `rusqlite` + `reqwest` + `zip`）重写，安装包体积从 ~75 MB 缩减至数 MB 级别，常驻运行内存大幅下降。
+  - 完整保留 `archive.db` 数据库结构与 `attachments/` 附件格式，首次启动自动探测并无缝继承旧版本地项目档案，AI API Key 接入系统钥匙串（`keyring`）原生加密存储。
+- **双端无边框一体化顶栏与完整业务迁移**：
+  - Windows 采用无边框窗口 + 自绘明/暗适配控制按钮（最小化 / 最大化 / 关闭），macOS 采用原生 `TitleBarStyle::Overlay` 保留红绿灯。
+  - `db.rs`、`ai.rs`、`backup.rs`、`assets.rs`、`updater.rs` 全部实现原生高性能移植，保留密码本地占位脱敏无损还原、SSE 流式优化、`.zip` 全量备份恢复及右下角悬浮一键热更能力。
+
+### 安装说明
+
+- **Windows**：下载 `ProjectArchiveVault-Setup-2.0.0-x64.exe` 安装即可（基于系统 WebView2，安装包仅数 MB）。
+- **macOS**：Apple Silicon 芯片请下载 `ProjectArchiveVault-2.0.0-arm64.dmg`，Intel 芯片请下载 `ProjectArchiveVault-2.0.0-x64.dmg`。首次打开未签名应用如遇系统提示，右键点击图标选「打开」即可。
+
 ## v1.0.2
 
 ### 主要更新

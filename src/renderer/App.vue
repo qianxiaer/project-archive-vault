@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef } from 'vue'
+import { Copy, Minus, Square, X } from 'lucide-vue-next'
 import type {
   AppSettings,
   DashboardData,
@@ -42,6 +43,7 @@ const showSettings = ref(false)
 const settings = ref<AppSettings | null>(null)
 const updateState = ref<UpdateState | null>(null)
 const updateBannerDismissed = ref(false)
+const isMaximized = ref(false)
 const isMacClient =
   typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent)
 let lastAlertedUpdateVer = ''
@@ -388,13 +390,30 @@ async function handleManualCheckUpdates(): Promise<void> {
   }
 }
 
+async function handleMinimize(): Promise<void> {
+  await window.vaultApi.minimizeWindow?.()
+}
+
+async function handleToggleMaximize(): Promise<void> {
+  const next = await window.vaultApi.toggleMaximizeWindow?.()
+  if (typeof next === 'boolean') {
+    isMaximized.value = next
+  }
+}
+
+async function handleCloseWindow(): Promise<void> {
+  await window.vaultApi.closeWindow?.()
+}
+
 onMounted(async () => {
-  const [loadedSettings, initialUpdate] = await Promise.all([
+  const [loadedSettings, initialUpdate, maxState] = await Promise.all([
     window.vaultApi.getSettings(),
-    window.vaultApi.getUpdateState()
+    window.vaultApi.getUpdateState(),
+    window.vaultApi.isWindowMaximized?.() ?? Promise.resolve(false)
   ])
   settings.value = loadedSettings
   updateState.value = initialUpdate
+  isMaximized.value = Boolean(maxState)
   initTheme(loadedSettings.theme)
 
   stopUpdateListener = window.vaultApi.onUpdateState((next) => {
@@ -428,22 +447,56 @@ onBeforeUnmount(() => {
   <div class="h-screen w-screen flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
     <!-- 无边框一体化拖拽顶栏 -->
     <header
+      data-tauri-drag-region
       class="app-drag h-9 shrink-0 flex items-center justify-between border-b border-slate-200/70 dark:border-slate-800/80 bg-slate-50 dark:bg-slate-950 select-none"
       :class="
         updateState?.platform === 'darwin' || isMacClient
           ? 'pl-[76px] pr-4'
-          : 'pl-3.5 pr-[140px]'
+          : 'pl-3.5 pr-0'
       "
+      @dblclick="handleToggleMaximize"
     >
-      <div class="flex items-center gap-2 min-w-0">
+      <div data-tauri-drag-region class="flex items-center gap-2 min-w-0 pointer-events-none">
         <span class="text-xs font-semibold tracking-tight text-slate-700 dark:text-slate-200 truncate">
           项目档案库
         </span>
         <span
           class="px-1.5 py-0.5 rounded text-[10px] font-mono bg-slate-200/70 dark:bg-slate-800 text-slate-500 dark:text-slate-400"
         >
-          v{{ updateState?.currentVersion || '1.0.2' }}
+          v{{ updateState?.currentVersion || '2.0.0' }}
         </span>
+      </div>
+
+      <!-- Windows / Linux 自绘最小化/最大化/关闭按钮 -->
+      <div
+        v-if="!(updateState?.platform === 'darwin' || isMacClient)"
+        class="app-no-drag flex items-stretch h-full shrink-0"
+      >
+        <button
+          type="button"
+          title="最小化"
+          class="w-11 h-full flex items-center justify-center text-slate-500 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors"
+          @click="handleMinimize"
+        >
+          <Minus class="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          :title="isMaximized ? '还原窗口' : '最大化'"
+          class="w-11 h-full flex items-center justify-center text-slate-500 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors"
+          @click="handleToggleMaximize"
+        >
+          <Copy v-if="isMaximized" class="w-3 h-3" />
+          <Square v-else class="w-3 h-3" />
+        </button>
+        <button
+          type="button"
+          title="关闭"
+          class="w-11 h-full flex items-center justify-center text-slate-500 dark:text-slate-300 hover:bg-rose-600 hover:text-white transition-colors"
+          @click="handleCloseWindow"
+        >
+          <X class="w-3.5 h-3.5" />
+        </button>
       </div>
     </header>
 

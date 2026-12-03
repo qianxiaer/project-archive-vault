@@ -514,7 +514,7 @@ function handleImportBackup(): void {
               版本与更新
             </h3>
             <span class="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-              v{{ updateState?.currentVersion || '1.0.2' }}
+              v{{ updateState?.currentVersion || '2.0.0' }}
               <template v-if="updateState?.isHotUpdated">（已热更新，壳 v{{ updateState.shellVersion }}）</template>
               <template v-else-if="updateState?.isPortable">（便携版）</template>
               <template v-else-if="updateState?.platform === 'darwin'">（macOS）</template>

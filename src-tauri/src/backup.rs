@@ -1,0 +1,509 @@
+use crate::db::VaultDatabase;
+use crate::models::ProjectRecord;
+use regex::Regex;
+use rusqlite::Connection;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::Path;
+use zip::write::SimpleFileOptions;
+use zip::{ZipArchive, ZipWriter};
+
+fn status_label(status: &str) -> &str {
+    match status {
+        "active" => "进行中",
+        "maintaining" => "维护中",
+        "paused" => "暂停",
+        "archived" => "已归档",
+        other => other,
+    }
+}
+
+pub fn export_backup_zip_to_path(data_dir: &Path, target_zip_path: &Path) -> Result<(), String> {
+    let file = File::create(target_zip_path).map_err(|e| format!("创建备份文件失败: {e}"))?;
+    let mut zip = ZipWriter::new(file);
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    let db_path = data_dir.join("archive.db");
+    if db_path.exists() {
+        let bytes = fs::read(&db_path).map_err(|e| format!("读取数据库失败: {e}"))?;
+        zip.start_file("archive.db", options)
+            .map_err(|e| format!("写入备份失败: {e}"))?;
+        zip.write_all(&bytes)
+            .map_err(|e| format!("写入备份失败: {e}"))?;
+    }
+
+    let attachments_dir = data_dir.join("attachments");
+    if attachments_dir.exists() {
+        let entries = fs::read_dir(&attachments_dir).map_err(|e| format!("读取附件目录失败: {e}"))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    let bytes = fs::read(&path).map_err(|e| format!("读取附件失败: {e}"))?;
+                    zip.start_file(format!("attachments/{name}"), options)
+                        .map_err(|e| format!("写入附件到压缩包失败: {e}"))?;
+                    zip.write_all(&bytes)
+                        .map_err(|e| format!("写入附件数据失败: {e}"))?;
+                }
+            }
+        }
+    }
+
+    zip.finish().map_err(|e| format!("完成压缩包写入失败: {e}"))?;
+    Ok(())
+}
+
+pub fn import_backup_zip_from_path(
+    zip_path: &Path,
+    data_dir: &Path,
+    vault_db: &VaultDatabase,
+) -> Result<usize, String> {
+    let file = File::open(zip_path).map_err(|e| format!("打开备份包失败: {e}"))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("解析备份包失败: {e}"))?;
+
+    let mut db_bytes: Option<Vec<u8>> = None;
+    let mut attachment_files: Vec<(String, Vec<u8>)> = Vec::new();
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("读取压缩条目失败: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let normalized = entry.name().replace('\\', "/");
+        if normalized == "archive.db" {
+            let mut buf = Vec::new();
+            entry
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("读取备份数据库失败: {e}"))?;
+            db_bytes = Some(buf);
+        } else if normalized.starts_with("attachments/") {
+            if normalized.contains("..") {
+                continue;
+            }
+            if let Some(name) = Path::new(&normalized).file_name().and_then(|n| n.to_str()) {
+                if !name.is_empty() && name != "." && name != ".." {
+                    let mut buf = Vec::new();
+                    entry
+                        .read_to_end(&mut buf)
+                        .map_err(|e| format!("读取附件失败: {e}"))?;
+                    attachment_files.push((name.to_string(), buf));
+                }
+            }
+        }
+    }
+
+    let db_bytes = db_bytes.ok_or_else(|| "无效的备份包：未找到 archive.db 文件".to_string())?;
+
+    // 写入临时文件并用 SQLite 验证结构完整性
+    fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    let tmp_check = data_dir.join("archive.db.verify.tmp");
+    fs::write(&tmp_check, &db_bytes).map_err(|e| format!("写入校验临时文件失败: {e}"))?;
+
+    let count: usize = {
+        let check_conn = Connection::open(&tmp_check).map_err(|e| {
+            let _ = fs::remove_file(&tmp_check);
+            format!("无效的数据库文件: {e}")
+        })?;
+        let has_projects: bool = check_conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='projects'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|c| c > 0)
+            .unwrap_or(false);
+        if !has_projects {
+            let _ = fs::remove_file(&tmp_check);
+            return Err("无效的备份包：缺少 projects 数据表".to_string());
+        }
+        let active_cnt: i64 = check_conn
+            .query_row(
+                "SELECT COUNT(*) FROM projects WHERE is_deleted = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        active_cnt.max(0) as usize
+    };
+
+    // 关闭旧数据库句柄并原子替换 archive.db（自动保留 .bak 备份）
+    vault_db.replace_database_file(&tmp_check, data_dir)?;
+
+    let attachments_dir = data_dir.join("attachments");
+    fs::create_dir_all(&attachments_dir).map_err(|e| format!("创建附件目录失败: {e}"))?;
+    let canon_att = fs::canonicalize(&attachments_dir)
+        .map_err(|e| format!("解析附件目录失败: {e}"))?;
+    for (file_name, bytes) in attachment_files {
+        let dest = canon_att.join(&file_name);
+        if dest.starts_with(&canon_att) {
+            fs::write(dest, bytes).map_err(|e| format!("恢复附件失败: {e}"))?;
+        }
+    }
+
+    Ok(count)
+}
+
+fn html_decode(text: &str) -> String {
+    text.replace("&nbsp;", " ")
+        .replace("&NBSP;", " ")
+        .replace("&lt;", "<")
+        .replace("&LT;", "<")
+        .replace("&gt;", ">")
+        .replace("&GT;", ">")
+        .replace("&amp;", "&")
+        .replace("&AMP;", "&")
+        .replace("&quot;", "\"")
+        .replace("&QUOT;", "\"")
+        .replace("&#39;", "'")
+}
+
+pub fn html_to_markdown(html: &str) -> String {
+    if html.is_empty() {
+        return String::new();
+    }
+    let mut md = html.to_string();
+
+    let re_pre = Regex::new(r"(?is)<pre[^>]*><code[^>]*>(.*?)</code></pre>").unwrap();
+    let re_br = Regex::new(r"(?i)<br\s*/?>").unwrap();
+    let re_tags = Regex::new(r"<[^>]+>").unwrap();
+    md = re_pre
+        .replace_all(&md, |caps: &regex::Captures| {
+            let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let s = re_br.replace_all(inner, "\n");
+            let s = re_tags.replace_all(&s, "");
+            format!("\n```\n{}\n```\n", html_decode(&s))
+        })
+        .to_string();
+
+    for lvl in 1..=6 {
+        let pat = format!(r"(?is)<h{lvl}[^>]*>(.*?)</h{lvl}>");
+        let re_h = Regex::new(&pat).unwrap();
+        let prefix = "#".repeat(lvl);
+        md = re_h
+            .replace_all(&md, |caps: &regex::Captures| {
+                let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let clean = re_tags.replace_all(inner, "").trim().to_string();
+                format!("\n{prefix} {clean}\n\n")
+            })
+            .to_string();
+    }
+
+    let re_img_alt =
+        Regex::new(r#"(?is)<img[^>]*src=["']([^"']+)["'][^>]*alt=["']?([^"'>]*)["']?[^>]*/?>"#)
+            .unwrap();
+    md = re_img_alt.replace_all(&md, "![$2]($1)").to_string();
+
+    let re_img = Regex::new(r#"(?is)<img[^>]*src=["']([^"']+)["'][^>]*/?>"#).unwrap();
+    md = re_img.replace_all(&md, "![]($1)").to_string();
+
+    let re_a = Regex::new(r#"(?is)<a[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>"#).unwrap();
+    md = re_a.replace_all(&md, "[$2]($1)").to_string();
+
+    let re_strong = Regex::new(r"(?is)<(?:strong|b)[^>]*>(.*?)</(?:strong|b)>").unwrap();
+    md = re_strong.replace_all(&md, "**$1**").to_string();
+
+    let re_em = Regex::new(r"(?is)<(?:em|i)[^>]*>(.*?)</(?:em|i)>").unwrap();
+    md = re_em.replace_all(&md, "*$1*").to_string();
+
+    let re_del = Regex::new(r"(?is)<(?:s|del|strike)[^>]*>(.*?)</(?:s|del|strike)>").unwrap();
+    md = re_del.replace_all(&md, "~~$1~~").to_string();
+
+    let re_code = Regex::new(r"(?is)<code[^>]*>(.*?)</code>").unwrap();
+    md = re_code.replace_all(&md, "`$1`").to_string();
+
+    let re_mark = Regex::new(r"(?is)<mark[^>]*>(.*?)</mark>").unwrap();
+    md = re_mark.replace_all(&md, "==$1==").to_string();
+
+    let re_bq = Regex::new(r"(?is)<blockquote[^>]*>(.*?)</blockquote>").unwrap();
+    let re_p_tag = Regex::new(r"(?i)</?p[^>]*>").unwrap();
+    md = re_bq
+        .replace_all(&md, |caps: &regex::Captures| {
+            let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let s = re_p_tag.replace_all(inner, "\n");
+            let clean = re_tags.replace_all(&s, "").trim().to_string();
+            let quoted: Vec<String> = clean.lines().map(|l| format!("> {l}")).collect();
+            format!("\n{}\n\n", quoted.join("\n"))
+        })
+        .to_string();
+
+    let re_li_done =
+        Regex::new(r#"(?is)<li[^>]*data-checked=["']true["'][^>]*>(.*?)</li>"#).unwrap();
+    md = re_li_done
+        .replace_all(&md, |caps: &regex::Captures| {
+            let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            format!("- [x] {}\n", re_tags.replace_all(inner, "").trim())
+        })
+        .to_string();
+
+    let re_li_todo =
+        Regex::new(r#"(?is)<li[^>]*data-checked=["']false["'][^>]*>(.*?)</li>"#).unwrap();
+    md = re_li_todo
+        .replace_all(&md, |caps: &regex::Captures| {
+            let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            format!("- [ ] {}\n", re_tags.replace_all(inner, "").trim())
+        })
+        .to_string();
+
+    let re_li = Regex::new(r"(?is)<li[^>]*>(.*?)</li>").unwrap();
+    md = re_li
+        .replace_all(&md, |caps: &regex::Captures| {
+            let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            format!("- {}\n", re_tags.replace_all(inner, "").trim())
+        })
+        .to_string();
+
+    let re_tr = Regex::new(r"(?is)<tr[^>]*>(.*?)</tr>").unwrap();
+    let re_cell = Regex::new(r"(?is)<(?:th|td)[^>]*>(.*?)</(?:th|td)>").unwrap();
+    md = re_tr
+        .replace_all(&md, |caps: &regex::Captures| {
+            let row_inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let mut cells = Vec::new();
+            for cell_caps in re_cell.captures_iter(row_inner) {
+                let c = cell_caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                cells.push(re_tags.replace_all(c, "").trim().to_string());
+            }
+            if cells.is_empty() {
+                String::new()
+            } else {
+                format!("| {} |\n", cells.join(" | "))
+            }
+        })
+        .to_string();
+
+    let re_hr = Regex::new(r"(?i)<hr\s*/?>").unwrap();
+    md = re_hr.replace_all(&md, "\n---\n").to_string();
+    md = re_br.replace_all(&md, "\n").to_string();
+    let re_p_end = Regex::new(r"(?i)</p>").unwrap();
+    md = re_p_end.replace_all(&md, "\n\n").to_string();
+    md = re_tags.replace_all(&md, "").to_string();
+    md = html_decode(&md);
+    let re_multi_nl = Regex::new(r"\n{3,}").unwrap();
+    re_multi_nl.replace_all(&md, "\n\n").trim().to_string()
+}
+
+pub fn build_project_markdown(project: &ProjectRecord) -> String {
+    let mut lines = vec![
+        format!(
+            "# {}",
+            if project.name.is_empty() {
+                "未命名项目"
+            } else {
+                &project.name
+            }
+        ),
+        String::new(),
+        format!(
+            "- **项目类型**：{}",
+            if project.project_type == "personal" {
+                "自研"
+            } else {
+                "工作"
+            }
+        ),
+        format!("- **项目状态**：{}", status_label(&project.status)),
+        format!(
+            "- **主位置**：{}",
+            if project.location.is_empty() {
+                "未填写"
+            } else {
+                &project.location
+            }
+        ),
+        format!(
+            "- **标签**：{}",
+            if project.tags.is_empty() {
+                "无".to_string()
+            } else {
+                project.tags.join("、")
+            }
+        ),
+        format!("- **创建时间**：{}", project.created_at),
+        format!("- **最后更新**：{}", project.updated_at),
+    ];
+
+    if !project.description.is_empty() {
+        lines.push(String::new());
+        lines.push("## 项目描述".to_string());
+        lines.push(String::new());
+        lines.push(project.description.clone());
+    }
+
+    if !project.extra_links.is_empty() {
+        lines.push(String::new());
+        lines.push("## 关联链接 / 路径".to_string());
+        lines.push(String::new());
+        for link in &project.extra_links {
+            let label = if link.label.is_empty() {
+                "链接"
+            } else {
+                &link.label
+            };
+            lines.push(format!("- {label}: {}", link.url));
+        }
+    }
+
+    let body_md = html_to_markdown(&project.notes_html);
+    lines.push(String::new());
+    lines.push("## 其他说明".to_string());
+    lines.push(String::new());
+    lines.push(if body_md.is_empty() {
+        "（暂无补充说明）".to_string()
+    } else {
+        body_md
+    });
+    lines.join("\n")
+}
+
+fn escape_html(str_val: &str) -> String {
+    str_val
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+pub fn build_project_html(project: &ProjectRecord) -> String {
+    let tags_html = if project.tags.is_empty() {
+        r#"<span class="muted">无标签</span>"#.to_string()
+    } else {
+        project
+            .tags
+            .iter()
+            .map(|t| format!(r#"<span class="tag">{}</span>"#, escape_html(t)))
+            .collect::<Vec<_>>()
+            .join("")
+    };
+
+    let links_html = if project.extra_links.is_empty() {
+        String::new()
+    } else {
+        let items: String = project
+            .extra_links
+            .iter()
+            .map(|l| {
+                let lbl = if l.label.is_empty() {
+                    "链接"
+                } else {
+                    &l.label
+                };
+                format!(
+                    "<li><strong>{}</strong>：<code>{}</code></li>",
+                    escape_html(lbl),
+                    escape_html(&l.url)
+                )
+            })
+            .collect();
+        format!("<h2>关联链接 / 路径</h2><ul>{items}</ul>")
+    };
+
+    let desc_html = if project.description.is_empty() {
+        String::new()
+    } else {
+        format!("<h2>项目描述</h2><p>{}</p>", escape_html(&project.description))
+    };
+
+    let notes_section = if project.notes_html.is_empty() {
+        r#"<p class="muted">（暂无补充说明）</p>"#.to_string()
+    } else {
+        project.notes_html.clone()
+    };
+
+    let type_label = if project.project_type == "personal" {
+        "自研"
+    } else {
+        "工作"
+    };
+    let loc_val = if project.location.is_empty() {
+        "未填写"
+    } else {
+        &project.location
+    };
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>{title} - 项目档案</title>
+  <style>
+    body {{ font-family: "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif; max-width: 900px; margin: 40px auto; padding: 0 24px; color: #1e293b; line-height: 1.7; background: #f8fafc; }}
+    .card {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 32px; box-shadow: 0 4px 20px rgba(15,23,42,0.05); }}
+    h1 {{ margin-top: 0; font-size: 26px; color: #0f172a; }}
+    .meta {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px 18px; background: #f1f5f9; padding: 16px; border-radius: 8px; margin: 16px 0 24px; font-size: 14px; }}
+    .tag {{ display: inline-block; background: #e0e7ff; color: #3730a3; padding: 2px 8px; border-radius: 999px; font-size: 12px; margin-right: 6px; }}
+    .muted {{ color: #64748b; }}
+    .notes {{ border-top: 1px solid #e2e8f0; padding-top: 20px; margin-top: 20px; }}
+    pre {{ background: #0f172a; color: #e2e8f0; padding: 14px; border-radius: 8px; overflow-x: auto; }}
+    code {{ background: #f1f5f9; padding: 2px 5px; border-radius: 4px; font-size: 0.9em; }}
+    pre code {{ background: transparent; padding: 0; }}
+    table {{ border-collapse: collapse; width: 100%; margin: 12px 0; }}
+    th, td {{ border: 1px solid #cbd5e1; padding: 8px 12px; text-align: left; }}
+    th {{ background: #f8fafc; }}
+    blockquote {{ border-left: 4px solid #6366f1; margin: 12px 0; padding: 6px 14px; color: #475569; background: #f8fafc; }}
+    img {{ max-width: 100%; border-radius: 8px; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>{title}</h1>
+    <div class="meta">
+      <div><strong>类型：</strong>{type_label}</div>
+      <div><strong>状态：</strong>{status}</div>
+      <div><strong>主位置：</strong><code>{loc}</code></div>
+      <div><strong>标签：</strong>{tags_html}</div>
+      <div><strong>创建时间：</strong>{created}</div>
+      <div><strong>最后更新：</strong>{updated}</div>
+    </div>
+    {desc_html}
+    {links_html}
+    <div class="notes">
+      <h2>其他说明</h2>
+      {notes_section}
+    </div>
+  </div>
+</body>
+</html>"#,
+        title = escape_html(&project.name),
+        status = escape_html(status_label(&project.status)),
+        loc = escape_html(loc_val),
+        created = escape_html(&project.created_at),
+        updated = escape_html(&project.updated_at),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ProjectCreateInput;
+    use uuid::Uuid;
+
+    #[test]
+    fn test_backup_export_and_import_zip() {
+        let base = std::env::temp_dir().join(format!("vault_bak_test_{}", Uuid::new_v4()));
+        let dir1 = base.join("d1");
+        let dir2 = base.join("d2");
+        fs::create_dir_all(dir1.join("attachments")).unwrap();
+        fs::create_dir_all(dir2.join("attachments")).unwrap();
+
+        let db1 = VaultDatabase::open(&dir1).unwrap();
+        db1.create_project(ProjectCreateInput {
+            name: Some("备份测试条目".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        fs::write(dir1.join("attachments").join("pic.png"), b"PNGDATA").unwrap();
+
+        let zip_path = base.join("backup.zip");
+        export_backup_zip_to_path(&dir1, &zip_path).unwrap();
+        assert!(zip_path.exists());
+
+        let db2 = VaultDatabase::open(&dir2).unwrap();
+        let imported_cnt = import_backup_zip_from_path(&zip_path, &dir2, &db2).unwrap();
+        assert_eq!(imported_cnt, 3);
+        assert!(dir2.join("attachments").join("pic.png").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

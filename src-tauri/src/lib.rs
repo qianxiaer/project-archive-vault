@@ -1,0 +1,769 @@
+pub mod ai;
+pub mod assets;
+pub mod backup;
+pub mod config;
+pub mod db;
+pub mod models;
+pub mod system;
+pub mod updater;
+
+use crate::ai::AiService;
+use crate::config::ConfigService;
+use crate::db::VaultDatabase;
+use crate::models::{
+    ActionResult, AiConfigUpdateInput, AiOptimizeInput, AiOptimizeResult, AiTestReply, AppSettings,
+    DashboardData, FilePathPayload, ImportCountPayload, PathCheckResult, ProjectCreateInput,
+    ProjectFilter, ProjectRecord, ProjectStats, ProjectUpdateInput, SaveImageInput, UpdateState,
+};
+use crate::updater::AppUpdaterService;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
+
+pub struct AppState {
+    pub config: Arc<ConfigService>,
+    pub db: Arc<VaultDatabase>,
+    pub ai: Arc<AiService>,
+    pub updater: Arc<AppUpdaterService>,
+    pub hot_server_port: Mutex<Option<u16>>,
+}
+
+fn static_mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase()
+        .as_str()
+    {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        _ => "application/octet-stream",
+    }
+}
+
+/// 仅在激活渲染层热更新目录时启动轻量 127.0.0.1 静态资源服务，使 WebView 保持安全 origin 与 Tauri IPC 能力
+pub fn start_hot_dir_server(root_dir: PathBuf) -> Result<u16, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("绑定本地热更端口失败: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("获取热更端口失败: {e}"))?
+        .port();
+    let canon_root = fs::canonicalize(&root_dir)
+        .map_err(|e| format!("解析热更目录失败: {e}"))?;
+
+    std::thread::spawn(move || {
+        for stream_res in listener.incoming() {
+            let Ok(mut stream) = stream_res else {
+                break;
+            };
+            let root = canon_root.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf) else {
+                    return;
+                };
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let raw_path = req_str
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let clean_rel = raw_path
+                    .split('?')
+                    .next()
+                    .unwrap_or("/")
+                    .trim_start_matches('/');
+                let rel = if clean_rel.is_empty() {
+                    "index.html"
+                } else {
+                    clean_rel
+                };
+
+                let target = if rel.contains("..") {
+                    root.join("index.html")
+                } else {
+                    let candidate = root.join(rel);
+                    if candidate.exists() && candidate.is_file() {
+                        candidate
+                    } else {
+                        root.join("index.html")
+                    }
+                };
+
+                let Ok(canon_target) = fs::canonicalize(&target) else {
+                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                    return;
+                };
+                if !canon_target.starts_with(&root) {
+                    let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                    return;
+                }
+
+                match fs::read(&canon_target) {
+                    Ok(body) => {
+                        let mime = static_mime(&canon_target);
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&body);
+                    }
+                    Err(_) => {
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                    }
+                }
+            });
+        }
+    });
+
+    Ok(port)
+}
+
+fn sanitize_file_name(name: &str) -> String {
+    let invalid = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+    let cleaned: String = name
+        .chars()
+        .map(|c| if invalid.contains(&c) { '_' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "项目档案".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[tauri::command]
+fn projects_list(state: State<'_, AppState>, filter: ProjectFilter) -> Result<Vec<ProjectRecord>, String> {
+    state.db.list_projects(filter)
+}
+
+#[tauri::command]
+fn projects_get(state: State<'_, AppState>, id: String) -> Result<Option<ProjectRecord>, String> {
+    state.db.get_project(&id)
+}
+
+#[tauri::command]
+fn projects_create(
+    state: State<'_, AppState>,
+    input: Option<ProjectCreateInput>,
+) -> Result<ProjectRecord, String> {
+    state.db.create_project(input.unwrap_or_default())
+}
+
+#[tauri::command]
+fn projects_update(
+    state: State<'_, AppState>,
+    id: String,
+    input: ProjectUpdateInput,
+) -> Result<ProjectRecord, String> {
+    state.db.update_project(&id, input)
+}
+
+#[tauri::command]
+fn projects_toggle_pin(state: State<'_, AppState>, id: String) -> Result<ProjectRecord, String> {
+    state.db.toggle_pin(&id)
+}
+
+#[tauri::command]
+fn projects_soft_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.soft_delete(&id)
+}
+
+#[tauri::command]
+fn projects_restore(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.restore_project(&id)
+}
+
+#[tauri::command]
+fn projects_hard_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.hard_delete(&id)
+}
+
+#[tauri::command]
+fn projects_empty_trash(state: State<'_, AppState>) -> Result<usize, String> {
+    state.db.empty_trash()
+}
+
+#[tauri::command]
+fn projects_stats(state: State<'_, AppState>) -> Result<ProjectStats, String> {
+    state.db.get_stats()
+}
+
+#[tauri::command]
+fn projects_dashboard(state: State<'_, AppState>) -> Result<DashboardData, String> {
+    state.db.get_dashboard_data()
+}
+
+async fn pick_folder_async(app: &AppHandle, default_path: Option<String>) -> Option<PathBuf> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut builder = app.dialog().file().set_title("选择本地文件夹");
+    if let Some(p) = default_path.filter(|s| !s.trim().is_empty() && Path::new(s).exists()) {
+        builder = builder.set_directory(p);
+    }
+    builder.pick_folder(move |fp| {
+        let _ = tx.send(fp.and_then(|f| f.into_path().ok()));
+    });
+    rx.await.ok().flatten()
+}
+
+async fn pick_file_async(
+    app: &AppHandle,
+    title: &str,
+    default_path: Option<String>,
+    filter: Option<(&str, &[&str])>,
+) -> Option<PathBuf> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut builder = app.dialog().file().set_title(title);
+    if let Some(p) = default_path.filter(|s| !s.trim().is_empty() && Path::new(s).exists()) {
+        builder = builder.set_directory(p);
+    }
+    if let Some((name, exts)) = filter {
+        builder = builder.add_filter(name, exts);
+    }
+    builder.pick_file(move |fp| {
+        let _ = tx.send(fp.and_then(|f| f.into_path().ok()));
+    });
+    rx.await.ok().flatten()
+}
+
+async fn save_file_async(
+    app: &AppHandle,
+    title: &str,
+    default_name: String,
+    filter: (&str, &[&str]),
+) -> Option<PathBuf> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title(title)
+        .set_file_name(default_name)
+        .add_filter(filter.0, filter.1)
+        .save_file(move |fp| {
+            let _ = tx.send(fp.and_then(|f| f.into_path().ok()));
+        });
+    rx.await.ok().flatten()
+}
+
+#[tauri::command]
+async fn system_select_directory(
+    app: AppHandle,
+    default_path: Option<String>,
+) -> Result<Option<String>, String> {
+    Ok(pick_folder_async(&app, default_path)
+        .await
+        .map(|p| p.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+async fn system_select_file(
+    app: AppHandle,
+    default_path: Option<String>,
+) -> Result<Option<String>, String> {
+    Ok(pick_file_async(&app, "选择本地文件", default_path, None)
+        .await
+        .map(|p| p.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+fn system_check_path(target: String) -> PathCheckResult {
+    system::check_location_path(&target)
+}
+
+#[tauri::command]
+fn system_open_location(app: AppHandle, target: String) -> ActionResult<()> {
+    system::open_target_location(&app, &target)
+}
+
+#[tauri::command]
+fn system_open_data_dir(app: AppHandle, state: State<'_, AppState>) -> ActionResult<()> {
+    let dir = state.config.get_data_dir();
+    match app.opener().open_path(dir.to_string_lossy().as_ref(), None::<&str>) {
+        Ok(_) => ActionResult::empty_ok(),
+        Err(e) => ActionResult::err(format!("打开目录失败：{e}")),
+    }
+}
+
+#[tauri::command]
+fn assets_save_image(state: State<'_, AppState>, input: SaveImageInput) -> Result<String, String> {
+    let dir = state.config.get_data_dir();
+    assets::save_image_asset(&dir, input)
+}
+
+#[tauri::command]
+async fn backup_export_zip(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ActionResult<FilePathPayload>, String> {
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let default_name = format!("项目档案库备份_{stamp}.zip");
+    let Some(dest_path) = save_file_async(
+        &app,
+        "导出全量备份包 (.zip)",
+        default_name,
+        ("ZIP 压缩备份", &["zip"]),
+    )
+    .await
+    else {
+        return Ok(ActionResult::canceled_with(None));
+    };
+
+    let data_dir = state.config.get_data_dir();
+    match backup::export_backup_zip_to_path(&data_dir, &dest_path) {
+        Ok(_) => Ok(ActionResult::success(FilePathPayload {
+            file_path: dest_path.to_string_lossy().to_string(),
+        })),
+        Err(e) => Ok(ActionResult::err(e)),
+    }
+}
+
+#[tauri::command]
+async fn backup_import_zip(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ActionResult<ImportCountPayload>, String> {
+    let Some(src_path) = pick_file_async(
+        &app,
+        "选择要恢复的备份包 (.zip)",
+        None,
+        Some(("ZIP 压缩备份", &["zip"])),
+    )
+    .await
+    else {
+        return Ok(ActionResult::canceled_with(None));
+    };
+
+    let data_dir = state.config.get_data_dir();
+    match backup::import_backup_zip_from_path(&src_path, &data_dir, &state.db) {
+        Ok(count) => Ok(ActionResult::success(ImportCountPayload { count })),
+        Err(e) => Ok(ActionResult::err(e)),
+    }
+}
+
+#[tauri::command]
+async fn export_markdown(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<ActionResult<FilePathPayload>, String> {
+    let Some(project) = state.db.get_project(&id)? else {
+        return Ok(ActionResult::err("项目不存在"));
+    };
+    let default_name = format!("{}.md", sanitize_file_name(&project.name));
+    let Some(dest_path) = save_file_async(
+        &app,
+        "导出为 Markdown 文档",
+        default_name,
+        ("Markdown 文件", &["md"]),
+    )
+    .await
+    else {
+        return Ok(ActionResult::canceled_with(None));
+    };
+
+    let md = backup::build_project_markdown(&project);
+    match fs::write(&dest_path, md) {
+        Ok(_) => Ok(ActionResult::success(FilePathPayload {
+            file_path: dest_path.to_string_lossy().to_string(),
+        })),
+        Err(e) => Ok(ActionResult::err(format!("写入文件失败：{e}"))),
+    }
+}
+
+#[tauri::command]
+async fn export_html(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<ActionResult<FilePathPayload>, String> {
+    let Some(project) = state.db.get_project(&id)? else {
+        return Ok(ActionResult::err("项目不存在"));
+    };
+    let default_name = format!("{}.html", sanitize_file_name(&project.name));
+    let Some(dest_path) = save_file_async(
+        &app,
+        "导出为 HTML 网页文档",
+        default_name,
+        ("HTML 文件", &["html"]),
+    )
+    .await
+    else {
+        return Ok(ActionResult::canceled_with(None));
+    };
+
+    let html = backup::build_project_html(&project);
+    match fs::write(&dest_path, html) {
+        Ok(_) => Ok(ActionResult::success(FilePathPayload {
+            file_path: dest_path.to_string_lossy().to_string(),
+        })),
+        Err(e) => Ok(ActionResult::err(format!("写入文件失败：{e}"))),
+    }
+}
+
+#[tauri::command]
+fn settings_get(state: State<'_, AppState>) -> AppSettings {
+    state.config.get_settings()
+}
+
+#[tauri::command]
+fn settings_set_theme(app: AppHandle, state: State<'_, AppState>, theme: String) -> AppSettings {
+    let updated = state.config.set_theme(&theme);
+    if let Some(win) = app.get_webview_window("main") {
+        let t = match updated.theme.as_str() {
+            "dark" => Some(tauri::Theme::Dark),
+            "light" => Some(tauri::Theme::Light),
+            _ => None,
+        };
+        let _ = win.set_theme(t);
+    }
+    updated
+}
+
+#[tauri::command]
+fn settings_change_data_dir(
+    state: State<'_, AppState>,
+    new_dir: String,
+    migrate_existing: bool,
+) -> ActionResult<AppSettings> {
+    match state.config.change_data_dir(&new_dir, migrate_existing) {
+        Ok(settings) => {
+            if let Err(e) = state.db.reload(Path::new(&settings.data_dir)) {
+                return ActionResult::err(e);
+            }
+            ActionResult::success(settings)
+        }
+        Err(e) => ActionResult::err(e),
+    }
+}
+
+#[tauri::command]
+fn settings_save_ai_config(
+    state: State<'_, AppState>,
+    input: AiConfigUpdateInput,
+) -> ActionResult<AppSettings> {
+    match state.config.save_ai_config(input) {
+        Ok(settings) => ActionResult::success(settings),
+        Err(e) => ActionResult::err(e),
+    }
+}
+
+#[tauri::command]
+async fn ai_test_connection(
+    state: State<'_, AppState>,
+    base_url: Option<String>,
+    model: Option<String>,
+    api_key: Option<String>,
+) -> Result<ActionResult<AiTestReply>, String> {
+    let saved = state.config.get_ai_runtime_config();
+    let final_base = base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&saved.base_url)
+        .to_string();
+    let final_model = model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&saved.model)
+        .to_string();
+    let final_key = api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&saved.api_key)
+        .to_string();
+
+    Ok(state
+        .ai
+        .test_connection(&final_base, &final_model, &final_key)
+        .await)
+}
+
+#[tauri::command]
+async fn ai_optimize(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: AiOptimizeInput,
+) -> Result<ActionResult<AiOptimizeResult>, String> {
+    let cfg = state.config.get_ai_runtime_config();
+    Ok(state
+        .ai
+        .optimize(cfg, input, move |progress| {
+            let _ = app.emit("ai:progress", &progress);
+        })
+        .await)
+}
+
+#[tauri::command]
+fn ai_cancel(state: State<'_, AppState>, request_id: String) {
+    state.ai.cancel(&request_id);
+}
+
+#[tauri::command]
+fn updater_get_state(state: State<'_, AppState>) -> UpdateState {
+    state.updater.get_state()
+}
+
+#[tauri::command]
+async fn updater_check(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ActionResult<UpdateState>, String> {
+    Ok(state.updater.check_for_updates(&app, false).await)
+}
+
+#[tauri::command]
+async fn updater_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ActionResult<UpdateState>, String> {
+    let res = state.updater.download_update(&app).await;
+    if res.ok {
+        if let Some(hot_dir) = state.updater.get_active_renderer_dir() {
+            if let Ok(port) = start_hot_dir_server(hot_dir) {
+                *state.hot_server_port.lock().unwrap() = Some(port);
+                if let Some(win) = app.get_webview_window("main") {
+                    if let Ok(url) = format!("http://127.0.0.1:{port}/index.html").parse() {
+                        let _ = win.navigate(url);
+                    }
+                }
+            }
+        }
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+fn updater_install() -> ActionResult<()> {
+    ActionResult::err("请使用应用内热更新或打开下载页安装最新版本")
+}
+
+#[tauri::command]
+fn updater_ignore_version(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    version: String,
+) -> UpdateState {
+    state.updater.ignore_version(&app, &version)
+}
+
+#[tauri::command]
+fn updater_clear_ignored_version(app: AppHandle, state: State<'_, AppState>) -> UpdateState {
+    state.updater.clear_ignored_version(&app)
+}
+
+#[tauri::command]
+fn updater_open_release_page(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    target_url: Option<String>,
+) -> ActionResult<()> {
+    state.updater.open_release_page(&app, target_url.as_deref())
+}
+
+#[tauri::command]
+fn window_minimize(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.minimize();
+    }
+}
+
+#[tauri::command]
+fn window_toggle_maximize(app: AppHandle) -> bool {
+    if let Some(win) = app.get_webview_window("main") {
+        let is_max = win.is_maximized().unwrap_or(false);
+        if is_max {
+            let _ = win.unmaximize();
+            return false;
+        } else {
+            let _ = win.maximize();
+            return true;
+        }
+    }
+    false
+}
+
+#[tauri::command]
+fn window_is_maximized(app: AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|w| w.is_maximized().ok())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn window_close(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.close();
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .register_uri_scheme_protocol("vault-asset", |ctx, request| {
+            let app = ctx.app_handle();
+            let state = app.state::<AppState>();
+            let data_dir = state.config.get_data_dir();
+            let uri_str = request.uri().to_string();
+
+            if let Some(file_path) = assets::resolve_vault_asset_file_path(&data_dir, &uri_str) {
+                if let Ok(bytes) = fs::read(&file_path) {
+                    let mime = assets::mime_from_path(&file_path);
+                    return tauri::http::Response::builder()
+                        .status(200)
+                        .header("Content-Type", mime)
+                        .header("Access-Control-Allow-Origin", "*")
+                        .body(bytes)
+                        .unwrap();
+                }
+            }
+
+            tauri::http::Response::builder()
+                .status(404)
+                .body(b"Not Found".to_vec())
+                .unwrap()
+        })
+        .setup(|app| {
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("获取应用数据目录失败: {e}"))?;
+            let config = Arc::new(ConfigService::new(app_data_dir.clone()));
+            let data_dir = config.get_data_dir();
+            let db = Arc::new(VaultDatabase::open(&data_dir)?);
+            let ai = Arc::new(AiService::new());
+            let shell_ver = app.package_info().version.to_string();
+            let updater = Arc::new(AppUpdaterService::new(
+                app_data_dir,
+                shell_ver,
+                Arc::clone(&config),
+            ));
+
+            let mut hot_port: Option<u16> = None;
+            let initial_url = if !cfg!(debug_assertions) {
+                if let Some(hot_dir) = updater.get_active_renderer_dir() {
+                    if let Ok(port) = start_hot_dir_server(hot_dir) {
+                        hot_port = Some(port);
+                        WebviewUrl::External(
+                            format!("http://127.0.0.1:{port}/index.html").parse().unwrap(),
+                        )
+                    } else {
+                        WebviewUrl::App("index.html".into())
+                    }
+                } else {
+                    WebviewUrl::App("index.html".into())
+                }
+            } else {
+                WebviewUrl::App("index.html".into())
+            };
+
+            app.manage(AppState {
+                config: Arc::clone(&config),
+                db,
+                ai,
+                updater: Arc::clone(&updater),
+                hot_server_port: Mutex::new(hot_port),
+            });
+
+            let theme_str = config.get_settings().theme;
+            let tauri_theme = match theme_str.as_str() {
+                "dark" => Some(tauri::Theme::Dark),
+                "light" => Some(tauri::Theme::Light),
+                _ => None,
+            };
+
+            let mut win_builder = WebviewWindowBuilder::new(app, "main", initial_url)
+                .title("项目档案库")
+                .inner_size(1360.0, 860.0)
+                .min_inner_size(1024.0, 680.0)
+                .center()
+                .theme(tauri_theme);
+
+            #[cfg(target_os = "macos")]
+            {
+                win_builder = win_builder
+                    .decorations(true)
+                    .title_bar_style(tauri::TitleBarStyle::Overlay)
+                    .hidden_title(true);
+            }
+
+            #[cfg(not(target_os = "macos"))]
+            {
+                win_builder = win_builder.decorations(false);
+            }
+
+            let _win = win_builder.build()?;
+
+            let handle = app.handle().clone();
+            let updater_bg = Arc::clone(&updater);
+            if !cfg!(debug_assertions) {
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                    let _ = updater_bg.check_for_updates(&handle, true).await;
+                });
+            }
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            projects_list,
+            projects_get,
+            projects_create,
+            projects_update,
+            projects_toggle_pin,
+            projects_soft_delete,
+            projects_restore,
+            projects_hard_delete,
+            projects_empty_trash,
+            projects_stats,
+            projects_dashboard,
+            system_select_directory,
+            system_select_file,
+            system_check_path,
+            system_open_location,
+            system_open_data_dir,
+            assets_save_image,
+            backup_export_zip,
+            backup_import_zip,
+            export_markdown,
+            export_html,
+            settings_get,
+            settings_set_theme,
+            settings_change_data_dir,
+            settings_save_ai_config,
+            ai_test_connection,
+            ai_optimize,
+            ai_cancel,
+            updater_get_state,
+            updater_check,
+            updater_download,
+            updater_install,
+            updater_ignore_version,
+            updater_clear_ignored_version,
+            updater_open_release_page,
+            window_minimize,
+            window_toggle_maximize,
+            window_is_maximized,
+            window_close,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

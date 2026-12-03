@@ -1,0 +1,26 @@
+import { resolve } from 'node:path'
+import vue from '@vitejs/plugin-vue'
+import { defineConfig } from 'vite'
+
+export default defineConfig({
+  root: resolve(__dirname, 'src/renderer'),
+  base: './',
+  css: {
+    postcss: resolve(__dirname)
+  },
+  server: {
+    port: 5173,
+    strictPort: true
+  },
+  build: {
+    outDir: resolve(__dirname, 'dist'),
+    emptyOutDir: true
+  },
+  resolve: {
+    alias: {
+      '@': resolve(__dirname, 'src/renderer'),
+      '@shared': resolve(__dirname, 'src/shared')
+    }
+  },
+  plugins: [vue()]
+})

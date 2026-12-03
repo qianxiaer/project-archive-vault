@@ -1,9 +1,8 @@
 {
   "name": "project-archive-vault",
-  "version": "1.0.2",
-  "minShellVersion": "1.0.2",
+  "version": "2.0.0",
+  "minShellVersion": "2.0.0",
   "description": "项目档案库 - 本地桌面项目档案与富文本说明管理工具",
-  "main": "./out/main/index.js",
   "author": "csh",
   "license": "MIT",
   "homepage": "https://github.com/qianxiaer/project-archive-vault#readme",
@@ -15,7 +14,8 @@
     "url": "https://github.com/qianxiaer/project-archive-vault/issues"
   },
   "keywords": [
-    "electron",
+    "tauri",
+    "rust",
     "vue3",
     "typescript",
     "tiptap",
@@ -24,22 +24,23 @@
     "project-archive"
   ],
   "scripts": {
-    "dev": "electron-vite dev",
-    "build": "electron-vite build",
-    "preview": "electron-vite preview",
-    "typecheck": "tsc --noEmit -p tsconfig.node.json && vue-tsc --noEmit -p tsconfig.web.json",
-    "build:win": "npm run build && electron-builder --win",
-    "build:mac": "npm run build && electron-builder --mac",
-    "build:hot": "npm run build && node scripts/build-hot-update.mjs",
+    "dev:web": "vite",
+    "build:web": "vite build",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "tauri": "tauri",
+    "typecheck": "vue-tsc --noEmit -p tsconfig.web.json",
+    "build:hot": "npm run build:web && node scripts/build-hot-update.mjs",
+    "verify": "node scripts/verify-v2.mjs",
     "generate:icon": "node scripts/generate-icon.mjs"
   },
   "dependencies": {
-    "adm-zip": "^0.5.16",
-    "electron-updater": "^6.8.11",
-    "sql.js": "^1.11.0"
+    "@tauri-apps/api": "^2.13.0",
+    "adm-zip": "^0.5.16"
   },
   "devDependencies": {
     "@tailwindcss/typography": "^0.5.15",
+    "@tauri-apps/cli": "^2.13.0",
     "@tiptap/extension-highlight": "^2.10.3",
     "@tiptap/extension-image": "^2.10.3",
     "@tiptap/extension-link": "^2.10.3",
@@ -57,12 +58,8 @@
     "@tiptap/vue-3": "^2.10.3",
     "@types/adm-zip": "^0.5.6",
     "@types/node": "^22.10.0",
-    "@types/sql.js": "^1.4.9",
     "@vitejs/plugin-vue": "^5.2.0",
     "autoprefixer": "^10.4.20",
-    "electron": "33.4.11",
-    "electron-builder": "^25.1.8",
-    "electron-vite": "^2.3.0",
     "lucide-vue-next": "^0.460.0",
     "postcss": "^8.4.49",
     "tailwindcss": "^3.4.15",
