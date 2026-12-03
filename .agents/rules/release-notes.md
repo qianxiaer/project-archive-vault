@@ -22,3 +22,6 @@
 2. **触发自动发版**：
    - 本地通过 `npm run typecheck`、`npm run build`、`node scripts/build-hot-update.mjs`、`node scripts/verify-core.mjs` 后提交代码并推送 `main`。
    - 打上对应 `vX.Y.Z` 标签并推送到远端，`release.yml` 会自动提取 `CHANGELOG.md` 对应章节生成 GitHub Release 并完成 Windows + macOS 双平台包及热更包上传。
+
+3. **Git 提交备注规范**：
+   - 本项目所有 `git commit` 的提交备注（commit message）**一律使用简体中文**描述改动内容（如 `feat: 新增xxx`、`fix: 修复xxx`、`docs: 更新xxx`、`chore: 调整xxx`，类名、方法名与技术标识可保留原始英文）。
