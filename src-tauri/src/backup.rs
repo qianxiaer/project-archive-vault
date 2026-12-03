@@ -1,10 +1,14 @@
+use crate::assets::{mime_from_path, resolve_vault_asset_file_path};
 use crate::db::VaultDatabase;
 use crate::models::ProjectRecord;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use regex::Regex;
 use rusqlite::Connection;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
@@ -369,7 +373,106 @@ fn escape_html(str_val: &str) -> String {
         .replace('"', "&quot;")
 }
 
+pub fn inline_vault_images_as_data_uri(html: &str, data_dir: &Path) -> String {
+    if html.is_empty() {
+        return String::new();
+    }
+    static RE_MEDIA_HTML: OnceLock<Regex> = OnceLock::new();
+    let re = RE_MEDIA_HTML.get_or_init(|| {
+        Regex::new(r#"(?i)(?:vault-asset://media|https?://vault-asset\.localhost/media)/([^\s"'<>?#]+)"#)
+            .unwrap()
+    });
+    let mut cache: HashMap<String, Option<String>> = HashMap::new();
+    re.replace_all(html, |caps: &regex::Captures| {
+        let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+        let filename = caps
+            .get(1)
+            .map(|m| m.as_str().trim_matches('/'))
+            .unwrap_or("");
+        if filename.is_empty() {
+            return full.to_string();
+        }
+        let cached = cache.entry(filename.to_string()).or_insert_with(|| {
+            let uri = format!("vault-asset://media/{filename}");
+            let file_path = resolve_vault_asset_file_path(data_dir, &uri)?;
+            let bytes = fs::read(&file_path).ok()?;
+            let mime = mime_from_path(&file_path);
+            Some(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+        });
+        cached.clone().unwrap_or_else(|| full.to_string())
+    })
+    .to_string()
+}
+
+pub fn build_project_html_with_assets(project: &ProjectRecord, data_dir: &Path) -> String {
+    build_project_html_inner(project, Some(data_dir))
+}
+
+pub fn export_project_markdown_to_path(
+    project: &ProjectRecord,
+    data_dir: &Path,
+    dest_path: &Path,
+) -> Result<(), String> {
+    let md = build_project_markdown(project);
+    static RE_MEDIA_MD: OnceLock<Regex> = OnceLock::new();
+    let re = RE_MEDIA_MD.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:vault-asset://media|https?://vault-asset\.localhost/media)/([^\s"'<>?#\)]+)"#,
+        )
+        .unwrap()
+    });
+
+    let stem = dest_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("project");
+    let assets_folder_name = format!("{stem}.assets");
+    let encoded_assets_folder = assets_folder_name.replace(' ', "%20");
+    let parent_dir = dest_path.parent().unwrap_or_else(|| Path::new("."));
+    let assets_dest_dir = parent_dir.join(&assets_folder_name);
+    let mut created_assets_dir = false;
+    let mut copied_files: HashMap<String, bool> = HashMap::new();
+
+    let final_md = re
+        .replace_all(&md, |caps: &regex::Captures| {
+            let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+            let filename = caps
+                .get(1)
+                .map(|m| m.as_str().trim_matches('/'))
+                .unwrap_or("");
+            if filename.is_empty() {
+                return full.to_string();
+            }
+            let ok = *copied_files.entry(filename.to_string()).or_insert_with(|| {
+                let uri = format!("vault-asset://media/{filename}");
+                let Some(src_path) = resolve_vault_asset_file_path(data_dir, &uri) else {
+                    return false;
+                };
+                if !created_assets_dir {
+                    if fs::create_dir_all(&assets_dest_dir).is_err() {
+                        return false;
+                    }
+                    created_assets_dir = true;
+                }
+                fs::copy(&src_path, assets_dest_dir.join(filename)).is_ok()
+            });
+            if ok {
+                format!("./{encoded_assets_folder}/{filename}")
+            } else {
+                full.to_string()
+            }
+        })
+        .to_string();
+
+    fs::write(dest_path, final_md).map_err(|e| format!("写入文件失败：{e}"))
+}
+
 pub fn build_project_html(project: &ProjectRecord) -> String {
+    build_project_html_inner(project, None)
+}
+
+fn build_project_html_inner(project: &ProjectRecord, data_dir: Option<&Path>) -> String {
     let tags_html = if project.tags.is_empty() {
         r#"<span class="muted">无标签</span>"#.to_string()
     } else {
@@ -411,6 +514,8 @@ pub fn build_project_html(project: &ProjectRecord) -> String {
 
     let notes_section = if project.notes_html.is_empty() {
         r#"<p class="muted">（暂无补充说明）</p>"#.to_string()
+    } else if let Some(dir) = data_dir {
+        inline_vault_images_as_data_uri(&project.notes_html, dir)
     } else {
         project.notes_html.clone()
     };
@@ -508,6 +613,55 @@ mod tests {
         let imported_cnt = import_backup_zip_from_path(&zip_path, &dir2, &db2).unwrap();
         assert_eq!(imported_cnt, 3);
         assert!(dir2.join("attachments").join("pic.png").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_export_html_and_markdown_assets() {
+        let base = std::env::temp_dir().join(format!("vault_export_test_{}", Uuid::new_v4()));
+        let data_dir = base.join("data");
+        let out_dir = base.join("out");
+        fs::create_dir_all(data_dir.join("attachments")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        fs::write(data_dir.join("attachments").join("pic.png"), b"PNGDATA").unwrap();
+
+        let rec = ProjectRecord {
+            id: "1".to_string(),
+            name: "导出图片测试".to_string(),
+            project_type: "work".to_string(),
+            status: "active".to_string(),
+            description: String::new(),
+            location: String::new(),
+            extra_links: Vec::new(),
+            tags: Vec::new(),
+            notes_html: r#"<p><img src="vault-asset://media/pic.png" alt="截图"></p>"#.to_string(),
+            notes_text: String::new(),
+            is_pinned: false,
+            is_deleted: false,
+            deleted_at: None,
+            created_at: "2026-12-03T00:00:00Z".to_string(),
+            updated_at: "2026-12-03T00:00:00Z".to_string(),
+        };
+
+        let html = build_project_html_with_assets(&rec, &data_dir);
+        assert!(html.contains("data:image/png;base64,"));
+        assert!(!html.contains("vault-asset://media/pic.png"));
+
+        let md_path = out_dir.join("测试文档.md");
+        export_project_markdown_to_path(&rec, &data_dir, &md_path).unwrap();
+        let md_text = fs::read_to_string(&md_path).unwrap();
+        assert!(md_text.contains("./测试文档.assets/pic.png"));
+        assert!(out_dir.join("测试文档.assets").join("pic.png").exists());
+
+        let no_img_rec = ProjectRecord {
+            notes_html: "<p>纯文本</p>".to_string(),
+            ..rec
+        };
+        let md_plain = out_dir.join("纯文本.md");
+        export_project_markdown_to_path(&no_img_rec, &data_dir, &md_plain).unwrap();
+        assert!(!out_dir.join("纯文本.assets").exists());
 
         let _ = fs::remove_dir_all(&base);
     }

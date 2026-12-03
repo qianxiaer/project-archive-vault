@@ -50,6 +50,8 @@ const isMacClient =
 let lastAlertedUpdateVer = ''
 let stopUpdateListener: (() => void) | null = null
 let stopWindowMaxListener: (() => void) | null = null
+let stopWindowCloseListener: (() => void) | null = null
+let isClosingWindow = false
 
 const isUpdateBannerVisible = computed(() => {
   const s = updateState.value
@@ -121,14 +123,17 @@ async function loadSelectedDetail(id: string | null): Promise<void> {
 async function loadAll(preferredId?: string | null): Promise<void> {
   loading.value = true
   try {
+    const needDash = viewMode.value === 'dashboard'
     const [list, st, dash] = await Promise.all([
       window.vaultApi.listProjects({ ...filter }),
       window.vaultApi.getStats(),
-      window.vaultApi.getDashboardData()
+      needDash ? window.vaultApi.getDashboardData() : Promise.resolve(dashboardData.value)
     ])
     projects.value = list
     stats.value = st
-    dashboardData.value = dash
+    if (needDash && dash) {
+      dashboardData.value = dash
+    }
 
     const targetId = preferredId !== undefined ? preferredId : selectedId.value
     const matched = targetId ? list.find((p) => p.id === targetId) : undefined
@@ -241,12 +246,7 @@ async function onProjectSaved(updated: ProjectRecord): Promise<void> {
   if (selectedProject.value?.id === updated.id) {
     selectedProject.value = updated
   }
-  const [st, dash] = await Promise.all([
-    window.vaultApi.getStats(),
-    window.vaultApi.getDashboardData()
-  ])
-  stats.value = st
-  dashboardData.value = dash
+  stats.value = await window.vaultApi.getStats()
 }
 
 async function togglePin(id: string): Promise<void> {
@@ -403,8 +403,23 @@ async function handleToggleMaximize(): Promise<void> {
   }
 }
 
-async function handleCloseWindow(): Promise<void> {
-  await window.vaultApi.closeWindow?.()
+async function performSafeClose(): Promise<void> {
+  if (isClosingWindow) return
+  isClosingWindow = true
+  try {
+    await projectDetailRef.value?.flushSave()
+  } catch {
+    // 忽略落盘异常，确保用户始终可以关闭窗口
+  }
+  if (window.vaultApi.confirmCloseWindow) {
+    await window.vaultApi.confirmCloseWindow()
+  } else {
+    await window.vaultApi.closeWindow?.()
+  }
+}
+
+function handleCloseWindow(): void {
+  void performSafeClose()
 }
 
 onMounted(async () => {
@@ -426,6 +441,11 @@ onMounted(async () => {
   stopWindowMaxListener =
     window.vaultApi.onWindowMaximizedChange?.((next) => {
       isMaximized.value = next
+    }) ?? null
+
+  stopWindowCloseListener =
+    window.vaultApi.onWindowCloseRequested?.(() => {
+      void performSafeClose()
     }) ?? null
 
   stopUpdateListener = window.vaultApi.onUpdateState((next) => {
@@ -451,6 +471,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   stopUpdateListener?.()
   stopWindowMaxListener?.()
+  stopWindowCloseListener?.()
   window.removeEventListener('keydown', handleGlobalKeydown)
   window.removeEventListener('beforeunload', handleBeforeUnload)
 })

@@ -174,9 +174,12 @@ export function installTauriVaultApi(): void {
     toggleMaximizeWindow: () => invoke('window_toggle_maximize'),
     isWindowMaximized: () => invoke('window_is_maximized'),
     closeWindow: () => invoke('window_close'),
+    confirmCloseWindow: () => invoke('window_confirm_close'),
     showWindow: () => invoke('window_show'),
     onWindowMaximizedChange: (listener: (isMaximized: boolean) => void) =>
-      createSafeEventSubscriber<boolean>('window:maximized-changed', listener)
+      createSafeEventSubscriber<boolean>('window:maximized-changed', listener),
+    onWindowCloseRequested: (listener: () => void) =>
+      createSafeEventSubscriber<void>('window:close-requested', listener)
   }
 
   window.vaultApi = api

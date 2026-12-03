@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { EditorContent, useEditor } from '@tiptap/vue-3'
 import { DOMSerializer } from '@tiptap/pm/model'
 import StarterKit from '@tiptap/starter-kit'
@@ -35,11 +35,13 @@ import {
   Link2,
   List,
   ListOrdered,
+  ListTree,
   Loader2,
   Minus,
   Quote,
   Redo2,
   RefreshCw,
+  RotateCcw,
   Sparkles,
   Square,
   Strikethrough,
@@ -47,7 +49,9 @@ import {
   Trash2,
   Underline as UnderlineIcon,
   Undo2,
-  X
+  X,
+  ZoomIn,
+  ZoomOut
 } from 'lucide-vue-next'
 import type { AiOptimizeMode, AiProjectContext, AiStreamProgress } from '../../shared/types'
 
@@ -76,6 +80,70 @@ const linkBubble = ref<{ visible: boolean; href: string; top: number; left: numb
   left: 12
 })
 let syncingFromProp = false
+
+// 图片灯箱预览与可折叠大纲目录
+const lightbox = reactive({
+  visible: false,
+  src: '',
+  alt: '',
+  scale: 1
+})
+const tocOpen = ref(false)
+const tocItems = ref<Array<{ idx: number; level: number; text: string }>>([])
+let tocTimer: number | null = null
+
+function openImageLightbox(src: string, alt = ''): void {
+  lightbox.src = src
+  lightbox.alt = alt
+  lightbox.scale = 1
+  lightbox.visible = true
+}
+
+function adjustLightboxScale(delta: number): void {
+  const next = Math.min(3, Math.max(0.5, Number((lightbox.scale + delta).toFixed(2))))
+  lightbox.scale = next
+}
+
+function handleLightboxWheel(event: WheelEvent): void {
+  adjustLightboxScale(event.deltaY < 0 ? 0.15 : -0.15)
+}
+
+function handleLightboxKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && lightbox.visible) {
+    lightbox.visible = false
+  }
+}
+
+function refreshToc(): void {
+  const root = editorBodyRef.value?.querySelector('.ProseMirror')
+  if (!root) {
+    tocItems.value = []
+    return
+  }
+  const headings = Array.from(root.querySelectorAll('h1, h2, h3'))
+  tocItems.value = headings
+    .map((el, idx) => ({
+      idx,
+      level: Number(el.tagName.slice(1)) || 1,
+      text: (el.textContent || '').trim()
+    }))
+    .filter((item) => item.text.length > 0)
+}
+
+function scheduleRefreshToc(): void {
+  if (tocTimer) window.clearTimeout(tocTimer)
+  tocTimer = window.setTimeout(() => {
+    refreshToc()
+  }, 120)
+}
+
+function scrollToHeading(idx: number): void {
+  const root = editorBodyRef.value?.querySelector('.ProseMirror')
+  if (!root) return
+  const headings = root.querySelectorAll('h1, h2, h3')
+  const target = headings[idx] as HTMLElement | undefined
+  target?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
 
 // MiniMax AI 优化面板状态
 const aiPanelOpen = ref(false)
@@ -233,6 +301,18 @@ const editor = useEditor({
         event.preventDefault()
         void openEditorLink(href)
         return true
+      },
+      dblclick: (_view, event) => {
+        const target = event.target as HTMLElement | null
+        if (target?.tagName === 'IMG') {
+          const src = (target as HTMLImageElement).src
+          if (src) {
+            event.preventDefault()
+            openImageLightbox(src, (target as HTMLImageElement).alt || '')
+            return true
+          }
+        }
+        return false
       }
     },
     handlePaste: (_view, event) => {
@@ -268,6 +348,7 @@ const editor = useEditor({
     if (syncingFromProp) return
     emit('update:modelValue', ed.getHTML())
     updateLinkBubble()
+    scheduleRefreshToc()
   },
   onSelectionUpdate: () => {
     updateLinkBubble()
@@ -289,6 +370,7 @@ watch(
     syncingFromProp = true
     ed.commands.setContent(val || '', false)
     syncingFromProp = false
+    scheduleRefreshToc()
   }
 )
 
@@ -307,11 +389,20 @@ onMounted(() => {
       aiProgress.value = progress
     }
   })
+  window.addEventListener('keydown', handleLightboxKeydown)
+  void nextTick(() => {
+    refreshToc()
+  })
 })
 
 onBeforeUnmount(() => {
   stopProgressListener?.()
   stopProgressListener = null
+  if (tocTimer) {
+    window.clearTimeout(tocTimer)
+    tocTimer = null
+  }
+  window.removeEventListener('keydown', handleLightboxKeydown)
   editor.value?.destroy()
 })
 
@@ -751,7 +842,28 @@ function applyAiResult(action: 'replace' | 'append'): void {
         <ImagePlus class="w-4 h-4" />
       </button>
 
-      <div class="ml-auto flex items-center pl-2">
+      <div class="ml-auto flex items-center gap-1.5 pl-2">
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs border transition-colors"
+          :class="
+            tocOpen
+              ? 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/60 dark:text-indigo-300 dark:border-indigo-800'
+              : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
+          "
+          title="展开/收起文档大纲目录 (H1-H3)"
+          @click="tocOpen = !tocOpen; if (tocOpen) refreshToc()"
+        >
+          <ListTree class="w-3.5 h-3.5" />
+          <span>大纲</span>
+          <span
+            v-if="tocItems.length > 0"
+            class="px-1 rounded text-[10px] font-mono bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400"
+          >
+            {{ tocItems.length }}
+          </span>
+        </button>
+
         <button
           type="button"
           class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium transition-all shadow-sm"
@@ -1012,87 +1124,197 @@ function applyAiResult(action: 'replace' | 'append'): void {
       </div>
     </div>
 
-    <!-- 编辑器正文区（相对定位，承载零跳动悬浮气泡） -->
-    <div class="relative flex-1 flex flex-col min-h-0 bg-white dark:bg-slate-900">
-      <div ref="editorBodyRef" class="vault-editor relative flex-1 overflow-y-auto">
-        <EditorContent :editor="editor" />
+    <!-- 编辑器正文区（相对定位，承载零跳动悬浮气泡与可折叠大纲） -->
+    <div class="relative flex-1 flex min-h-0 bg-white dark:bg-slate-900">
+      <div class="relative flex-1 flex flex-col min-w-0 min-h-0">
+        <div ref="editorBodyRef" class="vault-editor relative flex-1 overflow-y-auto">
+          <EditorContent :editor="editor" />
 
-        <!-- 链接悬浮气泡（跟随光标正下方，不占文档流高度） -->
+          <!-- 链接悬浮气泡（跟随光标正下方，不占文档流高度） -->
+          <div
+            v-if="editable !== false && linkBubble.visible"
+            class="absolute z-20 flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/95 dark:bg-slate-800/95 backdrop-blur border border-slate-200 dark:border-slate-700 shadow-lg text-xs"
+            :style="{ top: `${linkBubble.top}px`, left: `${linkBubble.left}px` }"
+            @mousedown.prevent
+          >
+            <Link2 class="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+            <span
+              class="max-w-[180px] truncate font-mono text-[11px] text-slate-600 dark:text-slate-300"
+              :title="`${linkBubble.href}（Ctrl+点击可直接打开）`"
+            >
+              {{ linkBubble.href }}
+            </span>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100"
+              @click="openEditorLink(linkBubble.href)"
+            >
+              <ExternalLink class="w-3 h-3" />
+              <span>打开</span>
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 tbl-op-btn"
+              title="复制链接"
+              @click="copyEditorLink(linkBubble.href)"
+            >
+              <Copy class="w-3 h-3" />
+            </button>
+            <button type="button" class="tbl-op-btn" @click="openLinkEditor">
+              修改
+            </button>
+            <button
+              type="button"
+              class="tbl-op-btn text-rose-600 dark:text-rose-400"
+              title="取消链接"
+              @click="editor?.chain().focus().unsetLink().run()"
+            >
+              移除
+            </button>
+          </div>
+        </div>
+
+        <!-- 表格悬浮操作条（右下角固定浮层，不占文档流高度） -->
         <div
-          v-if="editable !== false && linkBubble.visible"
-          class="absolute z-20 flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/95 dark:bg-slate-800/95 backdrop-blur border border-slate-200 dark:border-slate-700 shadow-lg text-xs"
-          :style="{ top: `${linkBubble.top}px`, left: `${linkBubble.left}px` }"
+          v-if="editable !== false && editor?.isActive('table')"
+          class="absolute bottom-3 right-4 z-20 flex flex-wrap items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white/95 dark:bg-slate-800/95 backdrop-blur border border-slate-200 dark:border-slate-700 shadow-lg text-xs"
           @mousedown.prevent
         >
-          <Link2 class="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-          <span
-            class="max-w-[180px] truncate font-mono text-[11px] text-slate-600 dark:text-slate-300"
-            :title="`${linkBubble.href}（Ctrl+点击可直接打开）`"
-          >
-            {{ linkBubble.href }}
-          </span>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100"
-            @click="openEditorLink(linkBubble.href)"
-          >
-            <ExternalLink class="w-3 h-3" />
-            <span>打开</span>
+          <span class="text-slate-400 mr-1">表格：</span>
+          <button type="button" class="tbl-op-btn" @click="editor.chain().focus().addRowAfter().run()">
+            +行
           </button>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1 tbl-op-btn"
-            title="复制链接"
-            @click="copyEditorLink(linkBubble.href)"
-          >
-            <Copy class="w-3 h-3" />
+          <button type="button" class="tbl-op-btn" @click="editor.chain().focus().deleteRow().run()">
+            删行
           </button>
-          <button type="button" class="tbl-op-btn" @click="openLinkEditor">
-            修改
+          <button type="button" class="tbl-op-btn" @click="editor.chain().focus().addColumnAfter().run()">
+            +列
+          </button>
+          <button type="button" class="tbl-op-btn" @click="editor.chain().focus().deleteColumn().run()">
+            删列
           </button>
           <button
             type="button"
             class="tbl-op-btn text-rose-600 dark:text-rose-400"
-            title="取消链接"
-            @click="editor?.chain().focus().unsetLink().run()"
+            @click="editor.chain().focus().deleteTable().run()"
           >
-            移除
+            <Trash2 class="w-3 h-3 inline mr-0.5" />删表
           </button>
         </div>
       </div>
 
-      <!-- 表格悬浮操作条（右下角固定浮层，不占文档流高度） -->
-      <div
-        v-if="editable !== false && editor?.isActive('table')"
-        class="absolute bottom-3 right-4 z-20 flex flex-wrap items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white/95 dark:bg-slate-800/95 backdrop-blur border border-slate-200 dark:border-slate-700 shadow-lg text-xs"
-        @mousedown.prevent
+      <!-- 可折叠大纲目录侧栏 -->
+      <aside
+        v-if="tocOpen"
+        class="w-52 shrink-0 border-l border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 flex flex-col min-h-0"
       >
-        <span class="text-slate-400 mr-1">表格：</span>
-        <button type="button" class="tbl-op-btn" @click="editor.chain().focus().addRowAfter().run()">
-          +行
-        </button>
-        <button type="button" class="tbl-op-btn" @click="editor.chain().focus().deleteRow().run()">
-          删行
-        </button>
-        <button type="button" class="tbl-op-btn" @click="editor.chain().focus().addColumnAfter().run()">
-          +列
-        </button>
-        <button type="button" class="tbl-op-btn" @click="editor.chain().focus().deleteColumn().run()">
-          删列
-        </button>
-        <button
-          type="button"
-          class="tbl-op-btn text-rose-600 dark:text-rose-400"
-          @click="editor.chain().focus().deleteTable().run()"
+        <div
+          class="px-3 py-2 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between text-[11px] font-semibold text-slate-500 dark:text-slate-400"
         >
-          <Trash2 class="w-3 h-3 inline mr-0.5" />删表
-        </button>
+          <span>文档大纲</span>
+          <button
+            type="button"
+            class="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800"
+            title="关闭大纲"
+            @click="tocOpen = false"
+          >
+            <X class="w-3.5 h-3.5" />
+          </button>
+        </div>
+        <div class="flex-1 overflow-y-auto p-2 space-y-0.5">
+          <button
+            v-for="item in tocItems"
+            :key="`${item.idx}-${item.text}`"
+            type="button"
+            class="w-full text-left px-2 py-1 rounded-md text-xs text-slate-600 dark:text-slate-300 hover:bg-indigo-50 hover:text-indigo-700 dark:hover:bg-indigo-950/60 dark:hover:text-indigo-300 truncate transition-colors"
+            :class="
+              item.level === 1
+                ? 'font-semibold'
+                : item.level === 2
+                  ? 'pl-4'
+                  : 'pl-6 text-[11px] text-slate-500 dark:text-slate-400'
+            "
+            :title="item.text"
+            @click="scrollToHeading(item.idx)"
+          >
+            {{ item.text }}
+          </button>
+          <div
+            v-if="tocItems.length === 0"
+            class="px-2 py-4 text-center text-[11px] text-slate-400 dark:text-slate-500"
+          >
+            暂无 H1–H3 标题
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- 图片全屏灯箱预览 -->
+    <div
+      v-if="lightbox.visible"
+      class="fixed inset-0 z-50 flex flex-col bg-slate-950/85 backdrop-blur-sm"
+      @click.self="lightbox.visible = false"
+      @wheel.prevent="handleLightboxWheel"
+    >
+      <div
+        class="h-12 shrink-0 px-4 flex items-center justify-between text-xs text-slate-200 border-b border-white/10"
+      >
+        <span class="truncate max-w-md font-medium">{{ lightbox.alt || '截图预览（双击正文图片可放大查看）' }}</span>
+        <div class="flex items-center gap-1.5">
+          <button
+            type="button"
+            class="p-1.5 rounded-lg hover:bg-white/10"
+            title="缩小"
+            @click="adjustLightboxScale(-0.25)"
+          >
+            <ZoomOut class="w-4 h-4" />
+          </button>
+          <span class="w-12 text-center font-mono">{{ Math.round(lightbox.scale * 100) }}%</span>
+          <button
+            type="button"
+            class="p-1.5 rounded-lg hover:bg-white/10"
+            title="放大"
+            @click="adjustLightboxScale(0.25)"
+          >
+            <ZoomIn class="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            class="p-1.5 rounded-lg hover:bg-white/10"
+            title="重置 1:1"
+            @click="lightbox.scale = 1"
+          >
+            <RotateCcw class="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            class="p-1.5 rounded-lg hover:bg-rose-500/80 ml-1"
+            title="关闭 (Esc)"
+            @click="lightbox.visible = false"
+          >
+            <X class="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+      <div
+        class="flex-1 min-h-0 overflow-auto flex items-center justify-center p-6"
+        @click.self="lightbox.visible = false"
+      >
+        <img
+          :src="lightbox.src"
+          :alt="lightbox.alt"
+          class="max-w-full max-h-full rounded-lg shadow-2xl transition-transform duration-150 select-none"
+          :style="{ transform: `scale(${lightbox.scale})` }"
+        />
       </div>
     </div>
   </div>
 </template>
 
 <style scoped>
+.vault-editor :deep(.ProseMirror img) {
+  cursor: zoom-in;
+}
 .toolbar-btn {
   @apply p-1.5 rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-200/80 dark:hover:bg-slate-700/80 disabled:opacity-35 disabled:pointer-events-none transition-colors;
 }

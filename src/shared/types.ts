@@ -310,6 +310,8 @@ export interface VaultApi {
   toggleMaximizeWindow?: () => Promise<boolean>
   isWindowMaximized?: () => Promise<boolean>
   closeWindow?: () => Promise<void>
+  confirmCloseWindow?: () => Promise<void>
   showWindow?: () => Promise<void>
   onWindowMaximizedChange?: (listener: (isMaximized: boolean) => void) => () => void
+  onWindowCloseRequested?: (listener: () => void) => () => void
 }

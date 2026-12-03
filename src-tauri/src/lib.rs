@@ -21,17 +21,25 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
+
+pub struct HotDirServer {
+    pub port: u16,
+    pub root: Arc<RwLock<PathBuf>>,
+}
 
 pub struct AppState {
     pub config: Arc<ConfigService>,
     pub db: Arc<VaultDatabase>,
     pub ai: Arc<AiService>,
     pub updater: Arc<AppUpdaterService>,
-    pub hot_server_port: Mutex<Option<u16>>,
+    pub hot_server: Mutex<Option<HotDirServer>>,
+    pub closing_confirmed: AtomicBool,
+    pub last_normal_size: Mutex<(f64, f64)>,
 }
 
 fn static_mime(path: &Path) -> &'static str {
@@ -55,24 +63,24 @@ fn static_mime(path: &Path) -> &'static str {
     }
 }
 
-/// 仅在激活渲染层热更新目录时启动轻量 127.0.0.1 静态资源服务，使 WebView 保持安全 origin 与 Tauri IPC 能力
-pub fn start_hot_dir_server(root_dir: PathBuf) -> Result<u16, String> {
+fn spawn_hot_dir_server(canon_root: PathBuf) -> Result<HotDirServer, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("绑定本地热更端口失败: {e}"))?;
     let port = listener
         .local_addr()
         .map_err(|e| format!("获取热更端口失败: {e}"))?
         .port();
-    let canon_root = fs::canonicalize(&root_dir)
-        .map_err(|e| format!("解析热更目录失败: {e}"))?;
+    let shared_root = Arc::new(RwLock::new(canon_root));
+    let root_for_accept = Arc::clone(&shared_root);
 
     std::thread::spawn(move || {
         for stream_res in listener.incoming() {
             let Ok(mut stream) = stream_res else {
                 break;
             };
-            let root = canon_root.clone();
+            let root_ref = Arc::clone(&root_for_accept);
             std::thread::spawn(move || {
+                let root = root_ref.read().unwrap().clone();
                 let mut buf = [0u8; 4096];
                 let Ok(n) = stream.read(&mut buf) else {
                     return;
@@ -132,6 +140,27 @@ pub fn start_hot_dir_server(root_dir: PathBuf) -> Result<u16, String> {
         }
     });
 
+    Ok(HotDirServer {
+        port,
+        root: shared_root,
+    })
+}
+
+/// 复用单端口静态服务：首次热更启动监听，同进程再次热更仅原子切换根目录
+pub fn ensure_hot_dir_server(
+    slot: &Mutex<Option<HotDirServer>>,
+    root_dir: PathBuf,
+) -> Result<u16, String> {
+    let canon_root =
+        fs::canonicalize(&root_dir).map_err(|e| format!("解析热更目录失败: {e}"))?;
+    let mut guard = slot.lock().unwrap();
+    if let Some(srv) = guard.as_ref() {
+        *srv.root.write().unwrap() = canon_root;
+        return Ok(srv.port);
+    }
+    let srv = spawn_hot_dir_server(canon_root)?;
+    let port = srv.port;
+    *guard = Some(srv);
     Ok(port)
 }
 
@@ -403,12 +432,12 @@ async fn export_markdown(
         return Ok(ActionResult::canceled_with(None));
     };
 
-    let md = backup::build_project_markdown(&project);
-    match fs::write(&dest_path, md) {
+    let data_dir = state.config.get_data_dir();
+    match backup::export_project_markdown_to_path(&project, &data_dir, &dest_path) {
         Ok(_) => Ok(ActionResult::success(FilePathPayload {
             file_path: dest_path.to_string_lossy().to_string(),
         })),
-        Err(e) => Ok(ActionResult::err(format!("写入文件失败：{e}"))),
+        Err(e) => Ok(ActionResult::err(e)),
     }
 }
 
@@ -433,7 +462,8 @@ async fn export_html(
         return Ok(ActionResult::canceled_with(None));
     };
 
-    let html = backup::build_project_html(&project);
+    let data_dir = state.config.get_data_dir();
+    let html = backup::build_project_html_with_assets(&project, &data_dir);
     match fs::write(&dest_path, html) {
         Ok(_) => Ok(ActionResult::success(FilePathPayload {
             file_path: dest_path.to_string_lossy().to_string(),
@@ -570,11 +600,17 @@ async fn updater_download(
             .unwrap_or(false);
         if should_switch_hot {
             if let Some(hot_dir) = state.updater.get_active_renderer_dir() {
-                if let Ok(port) = start_hot_dir_server(hot_dir) {
-                    *state.hot_server_port.lock().unwrap() = Some(port);
+                if let Ok(port) = ensure_hot_dir_server(&state.hot_server, hot_dir) {
+                    let ver = res
+                        .data
+                        .as_ref()
+                        .map(|d| d.current_version.as_str())
+                        .unwrap_or("hot");
                     state.updater.arm_boot_guard(app.clone());
                     if let Some(win) = app.get_webview_window("main") {
-                        if let Ok(url) = format!("http://127.0.0.1:{port}/index.html").parse() {
+                        if let Ok(url) =
+                            format!("http://127.0.0.1:{port}/index.html?v={ver}").parse()
+                        {
                             let _ = win.navigate(url);
                         }
                     }
@@ -647,10 +683,35 @@ fn window_is_maximized(app: AppHandle) -> bool {
         .unwrap_or(false)
 }
 
+fn persist_window_state(win: &tauri::WebviewWindow, state: &AppState) {
+    let is_max = win.is_maximized().unwrap_or(false);
+    if !is_max {
+        if let Ok(size) = win.inner_size() {
+            let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+            let lw = (size.width as f64) / scale;
+            let lh = (size.height as f64) / scale;
+            if lw >= 1024.0 && lh >= 680.0 {
+                *state.last_normal_size.lock().unwrap() = (lw, lh);
+            }
+        }
+    }
+    let (w, h) = *state.last_normal_size.lock().unwrap();
+    state.config.save_window_state(w, h, is_max);
+}
+
 #[tauri::command]
 fn window_close(app: AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.close();
+    }
+}
+
+#[tauri::command]
+fn window_confirm_close(app: AppHandle, state: State<'_, AppState>) {
+    state.closing_confirmed.store(true, Ordering::SeqCst);
+    if let Some(win) = app.get_webview_window("main") {
+        persist_window_state(&win, &state);
+        let _ = win.destroy();
     }
 }
 
@@ -712,11 +773,13 @@ pub fn run() {
                 Arc::clone(&config),
             ));
 
-            let mut hot_port: Option<u16> = None;
+            let win_cfg = config.get_window_state();
+            let hot_server_slot: Mutex<Option<HotDirServer>> = Mutex::new(None);
+            let mut has_hot_boot = false;
             let initial_url = if !cfg!(debug_assertions) {
                 if let Some(hot_dir) = updater.get_active_renderer_dir() {
-                    if let Ok(port) = start_hot_dir_server(hot_dir) {
-                        hot_port = Some(port);
+                    if let Ok(port) = ensure_hot_dir_server(&hot_server_slot, hot_dir) {
+                        has_hot_boot = true;
                         WebviewUrl::External(
                             format!("http://127.0.0.1:{port}/index.html").parse().unwrap(),
                         )
@@ -735,7 +798,9 @@ pub fn run() {
                 db,
                 ai,
                 updater: Arc::clone(&updater),
-                hot_server_port: Mutex::new(hot_port),
+                hot_server: hot_server_slot,
+                closing_confirmed: AtomicBool::new(false),
+                last_normal_size: Mutex::new((win_cfg.width, win_cfg.height)),
             });
 
             let theme_str = config.get_settings().theme;
@@ -747,11 +812,15 @@ pub fn run() {
 
             let mut win_builder = WebviewWindowBuilder::new(app, "main", initial_url)
                 .title("项目档案库")
-                .inner_size(1360.0, 860.0)
+                .inner_size(win_cfg.width, win_cfg.height)
                 .min_inner_size(1024.0, 680.0)
                 .center()
                 .visible(false)
                 .theme(tauri_theme);
+
+            if win_cfg.maximized {
+                win_builder = win_builder.maximized(true);
+            }
 
             #[cfg(target_os = "macos")]
             {
@@ -771,19 +840,49 @@ pub fn run() {
             let last_max = Arc::new(Mutex::new(win.is_maximized().unwrap_or(false)));
             let win_evt = win.clone();
             let last_max_evt = Arc::clone(&last_max);
-            win.on_window_event(move |event| {
-                if matches!(event, tauri::WindowEvent::Resized(_)) {
+            let app_evt = app.handle().clone();
+            win.on_window_event(move |event| match event {
+                tauri::WindowEvent::Resized(_) => {
                     if let Ok(curr) = win_evt.is_maximized() {
                         let mut guard = last_max_evt.lock().unwrap();
                         if *guard != curr {
                             *guard = curr;
                             let _ = win_evt.emit("window:maximized-changed", curr);
                         }
+                        if !curr {
+                            if let Ok(size) = win_evt.inner_size() {
+                                let scale = win_evt.scale_factor().unwrap_or(1.0).max(0.5);
+                                let lw = (size.width as f64) / scale;
+                                let lh = (size.height as f64) / scale;
+                                if lw >= 1024.0 && lh >= 680.0 {
+                                    let st = app_evt.state::<AppState>();
+                                    *st.last_normal_size.lock().unwrap() = (lw, lh);
+                                }
+                            }
+                        }
                     }
                 }
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    let st = app_evt.state::<AppState>();
+                    persist_window_state(&win_evt, &st);
+                    if !st.closing_confirmed.load(Ordering::SeqCst) {
+                        api.prevent_close();
+                        let _ = win_evt.emit("window:close-requested", ());
+                        let win_fb = win_evt.clone();
+                        let app_fb = app_evt.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            let st_fb = app_fb.state::<AppState>();
+                            if !st_fb.closing_confirmed.swap(true, Ordering::SeqCst) {
+                                let _ = win_fb.destroy();
+                            }
+                        });
+                    }
+                }
+                _ => {}
             });
 
-            if hot_port.is_some() {
+            if has_hot_boot {
                 updater.arm_boot_guard(app.handle().clone());
             }
 
@@ -850,6 +949,7 @@ pub fn run() {
             window_toggle_maximize,
             window_is_maximized,
             window_close,
+            window_confirm_close,
             window_show,
         ])
         .run(tauri::generate_context!())

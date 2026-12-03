@@ -23,6 +23,40 @@ struct StoredAiConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WindowStateConfig {
+    pub width: f64,
+    pub height: f64,
+    pub maximized: bool,
+}
+
+impl Default for WindowStateConfig {
+    fn default() -> Self {
+        Self {
+            width: 1360.0,
+            height: 860.0,
+            maximized: false,
+        }
+    }
+}
+
+fn clamp_window_width(w: f64) -> f64 {
+    if !w.is_finite() {
+        1360.0
+    } else {
+        w.clamp(1024.0, 3840.0)
+    }
+}
+
+fn clamp_window_height(h: f64) -> f64 {
+    if !h.is_finite() {
+        860.0
+    } else {
+        h.clamp(680.0, 2160.0)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct StoredConfig {
     data_dir: String,
     theme: String,
@@ -30,6 +64,8 @@ struct StoredConfig {
     ignored_update_version: String,
     #[serde(default)]
     ai: StoredAiConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_state: Option<WindowStateConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +234,11 @@ impl ConfigService {
                     theme,
                     ignored_update_version: parsed.ignored_update_version.trim().to_string(),
                     ai: normalize_ai_stored(Some(parsed.ai)),
+                    window_state: parsed.window_state.map(|ws| WindowStateConfig {
+                        width: clamp_window_width(ws.width),
+                        height: clamp_window_height(ws.height),
+                        maximized: ws.maximized,
+                    }),
                 };
             }
         }
@@ -207,6 +248,7 @@ impl ConfigService {
             theme: fallback_theme,
             ignored_update_version: fallback_ignored,
             ai: fallback_ai,
+            window_state: None,
         };
         let _ = Self::save_to_disk(config_path, &initial);
         initial
@@ -384,6 +426,8 @@ impl ConfigService {
             let old_db = old_dir.join("archive.db");
             let new_db = new_dir.join("archive.db");
             if old_db.exists() {
+                let _ = fs::remove_file(new_dir.join("archive.db-wal"));
+                let _ = fs::remove_file(new_dir.join("archive.db-shm"));
                 fs::copy(&old_db, &new_db).map_err(|e| format!("迁移数据库失败: {e}"))?;
             }
             copy_dir_files(&old_dir.join("attachments"), &new_dir.join("attachments"))?;
@@ -392,5 +436,71 @@ impl ConfigService {
         guard.data_dir = new_dir.to_string_lossy().to_string();
         Self::save_to_disk(&self.config_path, &guard)?;
         Ok(self.build_settings_from_guard(&guard))
+    }
+
+    pub fn get_window_state(&self) -> WindowStateConfig {
+        let guard = self.inner.lock().unwrap();
+        match &guard.window_state {
+            Some(ws) => WindowStateConfig {
+                width: clamp_window_width(ws.width),
+                height: clamp_window_height(ws.height),
+                maximized: ws.maximized,
+            },
+            None => WindowStateConfig::default(),
+        }
+    }
+
+    pub fn save_window_state(&self, width: f64, height: f64, maximized: bool) {
+        let mut guard = self.inner.lock().unwrap();
+        let prev = guard.window_state.clone().unwrap_or_default();
+        let next_w = if width.is_finite() && width >= 1024.0 {
+            clamp_window_width(width)
+        } else {
+            clamp_window_width(prev.width)
+        };
+        let next_h = if height.is_finite() && height >= 680.0 {
+            clamp_window_height(height)
+        } else {
+            clamp_window_height(prev.height)
+        };
+        guard.window_state = Some(WindowStateConfig {
+            width: next_w,
+            height: next_h,
+            maximized,
+        });
+        let _ = Self::save_to_disk(&self.config_path, &guard);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn test_window_state_persistence_and_clamp() {
+        let dir = std::env::temp_dir().join(format!("vault_cfg_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let svc = ConfigService::with_options(dir.clone(), false);
+
+        let def_ws = svc.get_window_state();
+        assert_eq!(def_ws.width, 1360.0);
+        assert_eq!(def_ws.height, 860.0);
+        assert!(!def_ws.maximized);
+
+        svc.save_window_state(1520.0, 920.0, true);
+        let reloaded = ConfigService::with_options(dir.clone(), false);
+        let ws = reloaded.get_window_state();
+        assert_eq!(ws.width, 1520.0);
+        assert_eq!(ws.height, 920.0);
+        assert!(ws.maximized);
+
+        reloaded.save_window_state(200.0, 99999.0, false);
+        let clamped = reloaded.get_window_state();
+        assert_eq!(clamped.width, 1520.0);
+        assert_eq!(clamped.height, 2160.0);
+        assert!(!clamped.maximized);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
