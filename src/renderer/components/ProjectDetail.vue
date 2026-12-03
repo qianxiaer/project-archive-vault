@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, reactive, ref, watch } from 'vue'
 import {
   AlertTriangle,
   Check,
@@ -30,7 +30,7 @@ import type {
   ProjectType,
   ProjectUpdateInput
 } from '../../shared/types'
-import RichTextEditor from './RichTextEditor.vue'
+const RichTextEditor = defineAsyncComponent(() => import('./RichTextEditor.vue'))
 
 const props = defineProps<{
   project: ProjectRecord | null

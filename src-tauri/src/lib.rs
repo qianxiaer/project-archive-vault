@@ -12,8 +12,9 @@ use crate::config::ConfigService;
 use crate::db::VaultDatabase;
 use crate::models::{
     ActionResult, AiConfigUpdateInput, AiOptimizeInput, AiOptimizeResult, AiTestReply, AppSettings,
-    DashboardData, FilePathPayload, ImportCountPayload, PathCheckResult, ProjectCreateInput,
-    ProjectFilter, ProjectRecord, ProjectStats, ProjectUpdateInput, SaveImageInput, UpdateState,
+    DashboardData, FilePathPayload, ImportCountPayload, OrphanAssetsCleanupResult,
+    OrphanAssetsScanResult, PathCheckResult, ProjectCreateInput, ProjectFilter, ProjectRecord,
+    ProjectStats, ProjectUpdateInput, SaveImageInput, UpdateState,
 };
 use crate::updater::AppUpdaterService;
 use std::fs;
@@ -306,6 +307,32 @@ fn assets_save_image(state: State<'_, AppState>, input: SaveImageInput) -> Resul
 }
 
 #[tauri::command]
+fn assets_scan_orphans(state: State<'_, AppState>) -> ActionResult<OrphanAssetsScanResult> {
+    let dir = state.config.get_data_dir();
+    match state
+        .db
+        .collect_all_notes_html()
+        .and_then(|notes| assets::scan_orphan_attachments(&dir, &notes))
+    {
+        Ok(res) => ActionResult::success(res),
+        Err(e) => ActionResult::err(e),
+    }
+}
+
+#[tauri::command]
+fn assets_cleanup_orphans(state: State<'_, AppState>) -> ActionResult<OrphanAssetsCleanupResult> {
+    let dir = state.config.get_data_dir();
+    match state
+        .db
+        .collect_all_notes_html()
+        .and_then(|notes| assets::cleanup_orphan_attachments(&dir, &notes))
+    {
+        Ok(res) => ActionResult::success(res),
+        Err(e) => ActionResult::err(e),
+    }
+}
+
+#[tauri::command]
 async fn backup_export_zip(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -324,7 +351,7 @@ async fn backup_export_zip(
     };
 
     let data_dir = state.config.get_data_dir();
-    match backup::export_backup_zip_to_path(&data_dir, &dest_path) {
+    match backup::export_backup_zip_to_path(&data_dir, &dest_path, &state.db) {
         Ok(_) => Ok(ActionResult::success(FilePathPayload {
             file_path: dest_path.to_string_lossy().to_string(),
         })),
@@ -440,6 +467,7 @@ fn settings_change_data_dir(
     new_dir: String,
     migrate_existing: bool,
 ) -> ActionResult<AppSettings> {
+    state.db.checkpoint_wal();
     match state.config.change_data_dir(&new_dir, migrate_existing) {
         Ok(settings) => {
             if let Err(e) = state.db.reload(Path::new(&settings.data_dir)) {
@@ -535,12 +563,20 @@ async fn updater_download(
 ) -> Result<ActionResult<UpdateState>, String> {
     let res = state.updater.download_update(&app).await;
     if res.ok {
-        if let Some(hot_dir) = state.updater.get_active_renderer_dir() {
-            if let Ok(port) = start_hot_dir_server(hot_dir) {
-                *state.hot_server_port.lock().unwrap() = Some(port);
-                if let Some(win) = app.get_webview_window("main") {
-                    if let Ok(url) = format!("http://127.0.0.1:{port}/index.html").parse() {
-                        let _ = win.navigate(url);
+        let should_switch_hot = res
+            .data
+            .as_ref()
+            .map(|d| d.update_mode == "hot" && d.is_hot_updated)
+            .unwrap_or(false);
+        if should_switch_hot {
+            if let Some(hot_dir) = state.updater.get_active_renderer_dir() {
+                if let Ok(port) = start_hot_dir_server(hot_dir) {
+                    *state.hot_server_port.lock().unwrap() = Some(port);
+                    state.updater.arm_boot_guard(app.clone());
+                    if let Some(win) = app.get_webview_window("main") {
+                        if let Ok(url) = format!("http://127.0.0.1:{port}/index.html").parse() {
+                            let _ = win.navigate(url);
+                        }
                     }
                 }
             }
@@ -550,8 +586,13 @@ async fn updater_download(
 }
 
 #[tauri::command]
-fn updater_install() -> ActionResult<()> {
-    ActionResult::err("请使用应用内热更新或打开下载页安装最新版本")
+fn updater_install(app: AppHandle, state: State<'_, AppState>) -> ActionResult<()> {
+    state.updater.install_downloaded_update(&app)
+}
+
+#[tauri::command]
+fn updater_confirm_boot(state: State<'_, AppState>) {
+    state.updater.confirm_boot();
 }
 
 #[tauri::command]
@@ -613,9 +654,23 @@ fn window_close(app: AppHandle) {
     }
 }
 
+#[tauri::command]
+fn window_show(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .register_uri_scheme_protocol("vault-asset", |ctx, request| {
@@ -695,6 +750,7 @@ pub fn run() {
                 .inner_size(1360.0, 860.0)
                 .min_inner_size(1024.0, 680.0)
                 .center()
+                .visible(false)
                 .theme(tauri_theme);
 
             #[cfg(target_os = "macos")]
@@ -710,7 +766,35 @@ pub fn run() {
                 win_builder = win_builder.decorations(false);
             }
 
-            let _win = win_builder.build()?;
+            let win = win_builder.build()?;
+
+            let last_max = Arc::new(Mutex::new(win.is_maximized().unwrap_or(false)));
+            let win_evt = win.clone();
+            let last_max_evt = Arc::clone(&last_max);
+            win.on_window_event(move |event| {
+                if matches!(event, tauri::WindowEvent::Resized(_)) {
+                    if let Ok(curr) = win_evt.is_maximized() {
+                        let mut guard = last_max_evt.lock().unwrap();
+                        if *guard != curr {
+                            *guard = curr;
+                            let _ = win_evt.emit("window:maximized-changed", curr);
+                        }
+                    }
+                }
+            });
+
+            if hot_port.is_some() {
+                updater.arm_boot_guard(app.handle().clone());
+            }
+
+            // 兜底显示定时器：防止极端异常下主窗口长时间不可见
+            let win_fallback = win.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                if let Ok(false) = win_fallback.is_visible() {
+                    let _ = win_fallback.show();
+                }
+            });
 
             let handle = app.handle().clone();
             let updater_bg = Arc::clone(&updater);
@@ -741,6 +825,8 @@ pub fn run() {
             system_open_location,
             system_open_data_dir,
             assets_save_image,
+            assets_scan_orphans,
+            assets_cleanup_orphans,
             backup_export_zip,
             backup_import_zip,
             export_markdown,
@@ -756,6 +842,7 @@ pub fn run() {
             updater_check,
             updater_download,
             updater_install,
+            updater_confirm_boot,
             updater_ignore_version,
             updater_clear_ignored_version,
             updater_open_release_page,
@@ -763,6 +850,7 @@ pub fn run() {
             window_toggle_maximize,
             window_is_maximized,
             window_close,
+            window_show,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

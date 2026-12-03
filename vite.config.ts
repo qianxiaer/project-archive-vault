@@ -14,7 +14,30 @@ export default defineConfig({
   },
   build: {
     outDir: resolve(__dirname, 'dist'),
-    emptyOutDir: true
+    emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return
+          if (
+            id.includes('@tiptap') ||
+            id.includes('prosemirror') ||
+            id.includes('@lezer')
+          ) {
+            return 'vendor-tiptap'
+          }
+          if (id.includes('lucide-vue-next')) {
+            return 'vendor-icons'
+          }
+          if (id.includes('@tauri-apps')) {
+            return 'vendor-tauri'
+          }
+          if (id.includes('/vue/') || id.includes('\\vue\\') || id.includes('@vue')) {
+            return 'vendor-vue'
+          }
+        }
+      }
+    }
   },
   resolve: {
     alias: {

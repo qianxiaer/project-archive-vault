@@ -245,6 +245,22 @@ pub struct ImportCountPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OrphanAssetsScanResult {
+    pub total_files: usize,
+    pub orphan_count: usize,
+    pub orphan_bytes: u64,
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrphanAssetsCleanupResult {
+    pub deleted_count: usize,
+    pub freed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SaveImageInput {
     pub data_base64: String,
     pub mime_type: String,
@@ -327,6 +343,21 @@ pub struct HotUpdateManifest {
     pub sha256: String,
     pub size: u64,
     pub published_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallerAssetInfo {
+    pub asset_name: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallerManifest {
+    pub version: String,
+    pub assets: HashMap<String, InstallerAssetInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

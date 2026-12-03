@@ -1,5 +1,25 @@
 # 更新日志
 
+## v2.1.0
+
+### 主要更新
+
+- **单实例防双开与无边框窗口手感升级**：
+  - 接入 `tauri-plugin-single-instance`，重复打开应用时自动唤醒并聚焦已有主窗口，避免多实例并发读写本地数据库。
+  - 主窗口默认延后到首帧主题就绪后显示（带 `1.5s` 兜底展示保护），消除暗夜模式冷启动闪白；新增 `window:maximized-changed` 事件监听，Windows 拖拽贴边最大化（Aero Snap）或快捷键调整后右上角最大化图标实时同步。
+- **双轨自更新闭环与大版本一键升级**：
+  - 补全热更新启动心跳确认（`updater_confirm_boot`）与 `6s` 超时自动回退内置版本保护，热更新异常永不白屏；新增 GitHub `403/429` API 限流自动降级直连检测，不受匿名接口配额影响。
+  - 新增全量安装包清单（`installer-manifest.json`）与应用内一键下载安装能力：大版本壳更新可在右下角 `UpdateBanner` 内直接流式下载、强校验 `SHA-256` 并一键静默覆盖升级（Windows）或拉起 `.dmg` 镜像（macOS）。
+- **数据库与前端性能优化及空间维护**：
+  - SQLite 默认开启 `WAL` 日志模式、`synchronous = NORMAL` 与 `busy_timeout = 5000`，列表查询去掉 `SELECT *` 与大体积 `notes_html` 扫描；备份导入导出自动执行 `wal_checkpoint` 并清理 WAL 伴生文件。
+  - 前端拆分 `vendor-tiptap` / `vendor-icons` / `vendor-vue` 独立分包，将 `RichTextEditor` 与 `SettingsModal` 改为按需异步加载，消除 `>500 kB` 打包警告并降低首屏内存占用。
+  - 在「设置 → 全量备份与迁移」中新增「附件空间维护（清理未引用图片）」，自动保护回收站项目引用，支持一键扫描并安全清理孤儿图片附件。
+
+### 安装说明
+
+- **Windows**：已安装 `v2.0.0` 可直接从发布页覆盖安装 `ProjectArchiveVault-Setup-2.1.0-x64.exe`；自 `v2.1.0` 起，后续小版本继续支持数百 KB 轻量热更新，大版本壳更新也支持应用内一键下载与静默升级。
+- **macOS**：Apple Silicon 芯片请下载 `ProjectArchiveVault-2.1.0-arm64.dmg`，Intel 芯片请下载 `ProjectArchiveVault-2.1.0-x64.dmg`。
+
 ## v2.0.0
 
 ### 主要更新

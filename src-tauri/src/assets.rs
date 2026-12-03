@@ -1,8 +1,11 @@
-use crate::models::SaveImageInput;
+use crate::models::{OrphanAssetsCleanupResult, OrphanAssetsScanResult, SaveImageInput};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Utc;
+use regex::Regex;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use url::Url;
 use uuid::Uuid;
 
@@ -98,4 +101,144 @@ pub fn resolve_vault_asset_file_path(data_dir: &Path, raw_url: &str) -> Option<P
         return None;
     }
     Some(candidate)
+}
+
+fn re_vault_media_ref() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:vault-asset://media|https?://vault-asset\.localhost/media)/([^\s"'<>?#]+)"#)
+            .unwrap()
+    })
+}
+
+pub fn extract_referenced_filenames(all_notes_html: &[String]) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let re = re_vault_media_ref();
+    for html in all_notes_html {
+        for caps in re.captures_iter(html) {
+            if let Some(m) = caps.get(1) {
+                let name = m.as_str().trim_matches('/').to_string();
+                if !name.is_empty() && !name.contains('/') && !name.contains('\\') {
+                    set.insert(name);
+                }
+            }
+        }
+    }
+    set
+}
+
+pub fn scan_orphan_attachments(
+    data_dir: &Path,
+    all_notes_html: &[String],
+) -> Result<OrphanAssetsScanResult, String> {
+    let attachments_dir = data_dir.join("attachments");
+    if !attachments_dir.exists() {
+        return Ok(OrphanAssetsScanResult {
+            total_files: 0,
+            orphan_count: 0,
+            orphan_bytes: 0,
+            files: Vec::new(),
+        });
+    }
+
+    let referenced = extract_referenced_filenames(all_notes_html);
+    let mut total_files = 0usize;
+    let mut orphan_bytes = 0u64;
+    let mut files = Vec::new();
+
+    let entries = fs::read_dir(&attachments_dir).map_err(|e| format!("读取附件目录失败: {e}"))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        total_files += 1;
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if !referenced.contains(name) {
+                let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                orphan_bytes += size;
+                files.push(name.to_string());
+            }
+        }
+    }
+    files.sort();
+
+    Ok(OrphanAssetsScanResult {
+        total_files,
+        orphan_count: files.len(),
+        orphan_bytes,
+        files,
+    })
+}
+
+pub fn cleanup_orphan_attachments(
+    data_dir: &Path,
+    all_notes_html: &[String],
+) -> Result<OrphanAssetsCleanupResult, String> {
+    let attachments_dir = data_dir.join("attachments");
+    if !attachments_dir.exists() {
+        return Ok(OrphanAssetsCleanupResult {
+            deleted_count: 0,
+            freed_bytes: 0,
+        });
+    }
+
+    let scan = scan_orphan_attachments(data_dir, all_notes_html)?;
+    let canon_dir =
+        fs::canonicalize(&attachments_dir).map_err(|e| format!("解析附件目录失败: {e}"))?;
+    let mut deleted_count = 0usize;
+    let mut freed_bytes = 0u64;
+
+    for name in scan.files {
+        if let Ok(canon_file) = fs::canonicalize(canon_dir.join(&name)) {
+            if canon_file.starts_with(&canon_dir) && canon_file.is_file() {
+                let size = fs::metadata(&canon_file).map(|m| m.len()).unwrap_or(0);
+                if fs::remove_file(&canon_file).is_ok() {
+                    deleted_count += 1;
+                    freed_bytes += size;
+                }
+            }
+        }
+    }
+
+    Ok(OrphanAssetsCleanupResult {
+        deleted_count,
+        freed_bytes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_orphan_attachment_scan_and_cleanup() {
+        let base = std::env::temp_dir().join(format!("vault_assets_test_{}", Uuid::new_v4()));
+        let att_dir = base.join("attachments");
+        fs::create_dir_all(&att_dir).unwrap();
+
+        fs::write(att_dir.join("used_active.png"), vec![1u8; 120]).unwrap();
+        fs::write(att_dir.join("used_trash.jpg"), vec![2u8; 80]).unwrap();
+        fs::write(att_dir.join("orphan_1.png"), vec![3u8; 256]).unwrap();
+
+        let notes = vec![
+            r#"<p><img src="vault-asset://media/used_active.png"></p>"#.to_string(),
+            r#"<p><img src="http://vault-asset.localhost/media/used_trash.jpg"></p>"#.to_string(),
+        ];
+
+        let scan = scan_orphan_attachments(&base, &notes).unwrap();
+        assert_eq!(scan.total_files, 3);
+        assert_eq!(scan.orphan_count, 1);
+        assert_eq!(scan.orphan_bytes, 256);
+        assert_eq!(scan.files, vec!["orphan_1.png".to_string()]);
+
+        let cleaned = cleanup_orphan_attachments(&base, &notes).unwrap();
+        assert_eq!(cleaned.deleted_count, 1);
+        assert_eq!(cleaned.freed_bytes, 256);
+        assert!(att_dir.join("used_active.png").exists());
+        assert!(att_dir.join("used_trash.jpg").exists());
+        assert!(!att_dir.join("orphan_1.png").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

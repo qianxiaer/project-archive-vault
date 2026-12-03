@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef } from 'vue'
 import { Copy, Minus, Square, X } from 'lucide-vue-next'
 import type {
   AppSettings,
@@ -14,9 +14,10 @@ import ConfirmModal from './components/ConfirmModal.vue'
 import DashboardView from './components/DashboardView.vue'
 import ProjectDetail from './components/ProjectDetail.vue'
 import ProjectList from './components/ProjectList.vue'
-import SettingsModal from './components/SettingsModal.vue'
 import Sidebar from './components/Sidebar.vue'
 import UpdateBanner from './components/UpdateBanner.vue'
+
+const SettingsModal = defineAsyncComponent(() => import('./components/SettingsModal.vue'))
 import { useTheme } from './composables/useTheme'
 import { useToast } from './composables/useToast'
 
@@ -48,6 +49,7 @@ const isMacClient =
   typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent)
 let lastAlertedUpdateVer = ''
 let stopUpdateListener: (() => void) | null = null
+let stopWindowMaxListener: (() => void) | null = null
 
 const isUpdateBannerVisible = computed(() => {
   const s = updateState.value
@@ -416,6 +418,16 @@ onMounted(async () => {
   isMaximized.value = Boolean(maxState)
   initTheme(loadedSettings.theme)
 
+  // 主题就绪并完成首帧绘制后显示主窗口并上报热更启动心跳
+  await nextTick()
+  void window.vaultApi.showWindow?.()
+  void window.vaultApi.confirmHotUpdateBoot?.()
+
+  stopWindowMaxListener =
+    window.vaultApi.onWindowMaximizedChange?.((next) => {
+      isMaximized.value = next
+    }) ?? null
+
   stopUpdateListener = window.vaultApi.onUpdateState((next) => {
     updateState.value = next
     if (next.status === 'available' && next.latestVersion && lastAlertedUpdateVer !== next.latestVersion) {
@@ -438,6 +450,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   stopUpdateListener?.()
+  stopWindowMaxListener?.()
   window.removeEventListener('keydown', handleGlobalKeydown)
   window.removeEventListener('beforeunload', handleBeforeUnload)
 })
@@ -572,6 +585,7 @@ onBeforeUnmount(() => {
 
     <!-- 设置与备份弹窗 -->
     <SettingsModal
+      v-if="showSettings"
       :visible="showSettings"
       :settings="settings"
       :theme-mode="themeMode"

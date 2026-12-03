@@ -13,11 +13,17 @@ import {
   Loader2,
   RefreshCw,
   Sparkles,
+  Trash2,
   Upload,
   X,
   XCircle
 } from 'lucide-vue-next'
-import type { AppSettings, ThemeMode, UpdateState } from '../../shared/types'
+import type {
+  AppSettings,
+  OrphanAssetsScanResult,
+  ThemeMode,
+  UpdateState
+} from '../../shared/types'
 
 const props = defineProps<{
   visible: boolean
@@ -37,6 +43,53 @@ const emit = defineEmits<{
 
 const migrateExisting = ref(true)
 const busy = ref(false)
+const orphanScan = ref<OrphanAssetsScanResult | null>(null)
+const orphanBusy = ref(false)
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  const kb = bytes / 1024
+  if (kb < 1024) return `${kb.toFixed(1)} KB`
+  return `${(kb / 1024).toFixed(2)} MB`
+}
+
+async function handleScanOrphans(): Promise<void> {
+  orphanBusy.value = true
+  try {
+    const res = await window.vaultApi.scanOrphanAssets()
+    if (res.ok && res.data) {
+      orphanScan.value = res.data
+      if (res.data.orphanCount === 0) {
+        emit('notify', {
+          message: `已扫描 ${res.data.totalFiles} 个附件文件，未发现未引用的多余图片`,
+          type: 'success'
+        })
+      }
+    } else {
+      emit('notify', { message: res.message || '扫描附件失败', type: 'error' })
+    }
+  } finally {
+    orphanBusy.value = false
+  }
+}
+
+async function handleCleanupOrphans(): Promise<void> {
+  orphanBusy.value = true
+  try {
+    const res = await window.vaultApi.cleanupOrphanAssets()
+    if (res.ok && res.data) {
+      orphanScan.value = null
+      emit('notify', {
+        message: `已清理 ${res.data.deletedCount} 个未引用图片，释放 ${formatBytes(res.data.freedBytes)}`,
+        type: 'success'
+      })
+    } else {
+      emit('notify', { message: res.message || '清理附件失败', type: 'error' })
+    }
+  } finally {
+    orphanBusy.value = false
+  }
+}
 
 const aiForm = reactive({
   baseUrl: 'https://api.minimaxi.com/v1',
@@ -336,6 +389,50 @@ function handleImportBackup(): void {
               </div>
             </button>
           </div>
+
+          <!-- 孤儿图片附件扫描与清理 -->
+          <div
+            class="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2.5"
+          >
+            <div class="min-w-0">
+              <div class="text-xs font-medium text-slate-700 dark:text-slate-200">
+                附件空间维护（清理未引用图片）
+              </div>
+              <div class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                <template v-if="orphanScan && orphanScan.orphanCount > 0">
+                  发现
+                  <span class="font-semibold text-amber-600 dark:text-amber-400">
+                    {{ orphanScan.orphanCount }}
+                  </span>
+                  个未被任何档案（含回收站）引用的图片，可释放 {{ formatBytes(orphanScan.orphanBytes) }}
+                </template>
+                <template v-else>
+                  扫描 attachments 目录中已被正文删除且未在回收站保留的冗余图片
+                </template>
+              </div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                :disabled="orphanBusy"
+                class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+                @click="handleScanOrphans"
+              >
+                <Loader2 v-if="orphanBusy" class="w-3.5 h-3.5 animate-spin" />
+                <span>{{ orphanScan ? '重新扫描' : '扫描多余图片' }}</span>
+              </button>
+              <button
+                v-if="orphanScan && orphanScan.orphanCount > 0"
+                type="button"
+                :disabled="orphanBusy"
+                class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium disabled:opacity-50"
+                @click="handleCleanupOrphans"
+              >
+                <Trash2 class="w-3.5 h-3.5" />
+                <span>立即清理</span>
+              </button>
+            </div>
+          </div>
         </section>
 
         <!-- MiniMax AI 配置 -->
@@ -589,7 +686,7 @@ function handleImportBackup(): void {
                   @click="startDownloadUpdate"
                 >
                   <Download class="w-3.5 h-3.5" />
-                  <span>下载差分更新</span>
+                  <span>一键下载更新</span>
                 </button>
                 <button
                   v-else-if="updateState?.status === 'available'"
@@ -607,7 +704,7 @@ function handleImportBackup(): void {
                   @click="restartAndInstallUpdate"
                 >
                   <RefreshCw class="w-3.5 h-3.5" />
-                  <span>立即重启并更新</span>
+                  <span>{{ updateState.platform === 'darwin' ? '打开安装镜像' : '立即重启并更新' }}</span>
                 </button>
 
                 <button

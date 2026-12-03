@@ -18,7 +18,12 @@ fn status_label(status: &str) -> &str {
     }
 }
 
-pub fn export_backup_zip_to_path(data_dir: &Path, target_zip_path: &Path) -> Result<(), String> {
+pub fn export_backup_zip_to_path(
+    data_dir: &Path,
+    target_zip_path: &Path,
+    vault_db: &VaultDatabase,
+) -> Result<(), String> {
+    vault_db.checkpoint_wal();
     let file = File::create(target_zip_path).map_err(|e| format!("创建备份文件失败: {e}"))?;
     let mut zip = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -496,7 +501,7 @@ mod tests {
         fs::write(dir1.join("attachments").join("pic.png"), b"PNGDATA").unwrap();
 
         let zip_path = base.join("backup.zip");
-        export_backup_zip_to_path(&dir1, &zip_path).unwrap();
+        export_backup_zip_to_path(&dir1, &zip_path, &db1).unwrap();
         assert!(zip_path.exists());
 
         let db2 = VaultDatabase::open(&dir2).unwrap();

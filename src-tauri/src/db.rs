@@ -176,6 +176,18 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectRecord> {
     })
 }
 
+fn configure_connection(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        r#"
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA busy_timeout = 5000;
+        "#,
+    )
+    .map_err(|e| format!("配置 SQLite PRAGMA 失败: {e}"))?;
+    Ok(())
+}
+
 fn init_schema_and_seed(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         r#"
@@ -324,6 +336,7 @@ impl VaultDatabase {
         fs::create_dir_all(data_dir).map_err(|e| format!("创建数据库目录失败: {e}"))?;
         let db_path = data_dir.join("archive.db");
         let conn = Connection::open(&db_path).map_err(|e| format!("打开数据库失败: {e}"))?;
+        configure_connection(&conn)?;
         init_schema_and_seed(&conn)?;
         Ok(Self {
             state: Mutex::new(DbState {
@@ -337,6 +350,7 @@ impl VaultDatabase {
         fs::create_dir_all(new_data_dir).map_err(|e| format!("创建新数据目录失败: {e}"))?;
         let db_path = new_data_dir.join("archive.db");
         let conn = Connection::open(&db_path).map_err(|e| format!("打开新数据库失败: {e}"))?;
+        configure_connection(&conn)?;
         init_schema_and_seed(&conn)?;
         let mut guard = self.state.lock().unwrap();
         guard.data_dir = new_data_dir.to_path_buf();
@@ -344,10 +358,16 @@ impl VaultDatabase {
         Ok(())
     }
 
+    pub fn checkpoint_wal(&self) {
+        let guard = self.state.lock().unwrap();
+        let _ = guard.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
     /// Windows 下文件被 SQLite 连接锁定时，先释放旧句柄再原子替换数据库文件并重新打开
     pub fn replace_database_file(&self, new_db_tmp: &Path, target_dir: &Path) -> Result<(), String> {
         fs::create_dir_all(target_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
         let mut guard = self.state.lock().unwrap();
+        let _ = guard.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         // 先切换为临时内存库以关闭对磁盘 archive.db 的文件句柄锁定
         guard.conn = Connection::open_in_memory()
             .map_err(|e| format!("临时释放数据库句柄失败: {e}"))?;
@@ -359,11 +379,16 @@ impl VaultDatabase {
             let _ = fs::copy(&current_db_path, bak_path);
         }
 
+        // 清理 WAL 伴生文件，防止旧 WAL 重放污染新导入的数据库
+        let _ = fs::remove_file(target_dir.join("archive.db-wal"));
+        let _ = fs::remove_file(target_dir.join("archive.db-shm"));
+
         fs::rename(new_db_tmp, &current_db_path)
             .map_err(|e| format!("替换数据库文件失败: {e}"))?;
 
         let conn =
             Connection::open(&current_db_path).map_err(|e| format!("重新打开数据库失败: {e}"))?;
+        configure_connection(&conn)?;
         init_schema_and_seed(&conn)?;
         guard.data_dir = target_dir.to_path_buf();
         guard.conn = conn;
@@ -408,8 +433,26 @@ impl VaultDatabase {
             "is_pinned DESC, updated_at DESC"
         };
 
+        let keywords: Vec<String> = filter
+            .keyword
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_lowercase()
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect();
+
+        // 显式列查询：列表始终跳过大体积 notes_html；无搜索关键词时同步跳过 notes_text
+        let select_cols = if keywords.is_empty() {
+            "id, name, type, status, description, location, extra_links, tags, '' AS notes_html, '' AS notes_text, is_pinned, is_deleted, deleted_at, created_at, updated_at"
+        } else {
+            "id, name, type, status, description, location, extra_links, tags, '' AS notes_html, notes_text, is_pinned, is_deleted, deleted_at, created_at, updated_at"
+        };
+
         let sql = format!(
-            "SELECT * FROM projects WHERE {} ORDER BY {}",
+            "SELECT {} FROM projects WHERE {} ORDER BY {}",
+            select_cols,
             clauses.join(" AND "),
             order_by
         );
@@ -423,15 +466,6 @@ impl VaultDatabase {
             .map_err(|e| format!("读取列表失败: {e}"))?;
 
         let tag_filter = filter.tag.as_deref().unwrap_or("").trim().to_string();
-        let keywords: Vec<String> = filter
-            .keyword
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .to_lowercase()
-            .split_whitespace()
-            .map(|s| s.to_string())
-            .collect();
 
         let mut out = Vec::new();
         for item_res in rows {
@@ -738,6 +772,22 @@ impl VaultDatabase {
         })
     }
 
+    pub fn collect_all_notes_html(&self) -> Result<Vec<String>, String> {
+        let guard = self.state.lock().unwrap();
+        let mut stmt = guard
+            .conn
+            .prepare("SELECT notes_html FROM projects WHERE notes_html != ''")
+            .map_err(|e| format!("查询项目正文失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("读取项目正文失败: {e}"))?;
+        let mut list = Vec::new();
+        for item in rows {
+            list.push(item.map_err(|e| format!("解析正文失败: {e}"))?);
+        }
+        Ok(list)
+    }
+
     pub fn get_dashboard_data(&self) -> Result<DashboardData, String> {
         let guard = self.state.lock().unwrap();
         let mut stmt = guard
@@ -1002,8 +1052,19 @@ mod tests {
         let full = db.get_project(&created.id).unwrap().unwrap();
         assert!(full.notes_html.contains("Docker"));
 
+        let mode: String = db
+            .state
+            .lock()
+            .unwrap()
+            .conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_lowercase(), "wal");
+
         db.soft_delete(&created.id).unwrap();
         assert_eq!(db.get_stats().unwrap().trash, 1);
+        let all_notes = db.collect_all_notes_html().unwrap();
+        assert!(all_notes.iter().any(|h| h.contains("Docker")));
         db.restore_project(&created.id).unwrap();
         assert_eq!(db.get_stats().unwrap().trash, 0);
 

@@ -1,15 +1,16 @@
 use crate::config::ConfigService;
-use crate::models::{ActionResult, HotUpdateManifest, UpdateState};
+use crate::models::{ActionResult, HotUpdateManifest, InstallerManifest, UpdateState};
 use futures_util::StreamExt;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
 use zip::ZipArchive;
 
@@ -31,6 +32,35 @@ struct PendingHotPackage {
     sha256: String,
     download_url: String,
     size: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PendingInstallerPackage {
+    version: String,
+    asset_name: String,
+    sha256: String,
+    download_url: String,
+    size: u64,
+}
+
+pub fn current_installer_platform_key() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Some("windows-x64"),
+        ("macos", "aarch64") => Some("darwin-arm64"),
+        ("macos", "x86_64") => Some("darwin-x64"),
+        _ => None,
+    }
+}
+
+pub fn parse_tag_from_release_url(url_str: &str) -> Option<String> {
+    let (_, after) = url_str.split_once("/releases/tag/")?;
+    let raw_tag = after.split(['/', '?', '#']).next().unwrap_or("").trim();
+    let ver = raw_tag.trim_start_matches(['v', 'V']).trim();
+    if ver.is_empty() {
+        None
+    } else {
+        Some(ver.to_string())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -262,6 +292,10 @@ pub struct AppUpdaterService {
     active_file_path: PathBuf,
     client: reqwest::Client,
     pending_hot: Mutex<Option<PendingHotPackage>>,
+    pending_installer: Mutex<Option<PendingInstallerPackage>>,
+    downloaded_installer_path: Mutex<Option<PathBuf>>,
+    boot_confirmed: AtomicBool,
+    boot_generation: AtomicU64,
 }
 
 impl AppUpdaterService {
@@ -319,6 +353,10 @@ impl AppUpdaterService {
             active_file_path,
             client,
             pending_hot: Mutex::new(None),
+            pending_installer: Mutex::new(None),
+            downloaded_installer_path: Mutex::new(None),
+            boot_confirmed: AtomicBool::new(true),
+            boot_generation: AtomicU64::new(0),
         }
     }
 
@@ -357,6 +395,40 @@ impl AppUpdaterService {
             s.status = "error".to_string();
             s.message = format!("热更新加载失败，已自动回退内置版本（{reason}）");
         });
+    }
+
+    pub fn arm_boot_guard(&self, app: AppHandle) {
+        self.boot_confirmed.store(false, Ordering::SeqCst);
+        let gen = self.boot_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            let state = app.state::<crate::AppState>();
+            state.updater.check_boot_timeout_and_rollback(&app, gen);
+        });
+    }
+
+    pub fn confirm_boot(&self) {
+        self.boot_confirmed.store(true, Ordering::SeqCst);
+    }
+
+    pub fn check_boot_timeout_and_rollback(&self, app: &AppHandle, expected_gen: u64) {
+        if self.boot_generation.load(Ordering::SeqCst) != expected_gen {
+            return;
+        }
+        if self.boot_confirmed.load(Ordering::SeqCst) {
+            return;
+        }
+        self.rollback_active_hot_update(app, "热更新页面启动超时");
+        if let Some(win) = app.get_webview_window("main") {
+            let builtin_url = if cfg!(target_os = "windows") {
+                "http://tauri.localhost/index.html"
+            } else {
+                "tauri://localhost/index.html"
+            };
+            if let Ok(parsed) = builtin_url.parse() {
+                let _ = win.navigate(parsed);
+            }
+        }
     }
 
     fn write_active_hot_record(&self, version: &str, dir: &Path) -> Result<(), String> {
@@ -427,7 +499,13 @@ impl AppUpdaterService {
             s.message = "正在检查新版本...".to_string();
         });
 
-        let res = match self
+        let mut used_redirect_fallback = false;
+        let mut latest_ver = String::new();
+        let mut release_url = RELEASES_PAGE_URL.to_string();
+        let mut release_notes = String::new();
+        let mut api_assets: Vec<GitHubAsset> = Vec::new();
+
+        match self
             .client
             .get(LATEST_RELEASE_API)
             .timeout(Duration::from_secs(10))
@@ -436,128 +514,117 @@ impl AppUpdaterService {
             .send()
             .await
         {
-            Ok(r) => r,
-            Err(e) => {
-                if silent {
+            Ok(res) => {
+                let status_code = res.status().as_u16();
+                if status_code == 404 {
                     let next = self.patch_state(Some(app), |s| {
-                        s.status = "idle".to_string();
-                        s.message.clear();
+                        s.status = "not-available".to_string();
+                        s.latest_version = current_ver.clone();
+                        s.release_notes.clear();
+                        s.message = "当前已是最新版本".to_string();
                     });
-                    return ActionResult {
-                        ok: false,
-                        canceled: None,
-                        message: Some(e.to_string()),
-                        data: Some(next),
+                    return ActionResult::success(next);
+                } else if status_code == 403 || status_code == 429 {
+                    used_redirect_fallback = true;
+                } else if !res.status().is_success() {
+                    return self.fail_check(app, silent, format!("检查更新失败：HTTP {status_code}"));
+                } else {
+                    let payload: GitHubRelease = match res.json().await {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return self.fail_check(app, silent, format!("解析版本信息失败：{e}"));
+                        }
                     };
+                    latest_ver = payload
+                        .tag_name
+                        .unwrap_or_default()
+                        .trim()
+                        .trim_start_matches(['v', 'V'])
+                        .to_string();
+                    release_url = payload
+                        .html_url
+                        .unwrap_or_else(|| RELEASES_PAGE_URL.to_string());
+                    release_notes = normalize_release_notes(payload.body.as_deref().unwrap_or(""));
+                    api_assets = payload.assets.unwrap_or_default();
                 }
-                let next = self.patch_state(Some(app), |s| {
-                    s.status = "error".to_string();
-                    s.message = format!("检查更新失败：{e}");
-                });
-                return ActionResult {
-                    ok: false,
-                    canceled: None,
-                    message: Some(next.message.clone()),
-                    data: Some(next),
-                };
             }
-        };
-
-        if res.status().as_u16() == 404 {
-            let next = self.patch_state(Some(app), |s| {
-                s.status = "not-available".to_string();
-                s.latest_version = current_ver.clone();
-                s.release_notes.clear();
-                s.message = "当前已是最新版本".to_string();
-            });
-            return ActionResult::success(next);
-        }
-
-        if !res.status().is_success() {
-            let code = res.status().as_u16();
-            if silent {
-                let next = self.patch_state(Some(app), |s| {
-                    s.status = "idle".to_string();
-                    s.message.clear();
-                });
-                return ActionResult {
-                    ok: false,
-                    canceled: None,
-                    message: Some(format!("HTTP {code}")),
-                    data: Some(next),
-                };
-            }
-            let next = self.patch_state(Some(app), |s| {
-                s.status = "error".to_string();
-                s.message = format!("检查更新失败：HTTP {code}");
-            });
-            return ActionResult {
-                ok: false,
-                canceled: None,
-                message: Some(next.message.clone()),
-                data: Some(next),
-            };
-        }
-
-        let payload: GitHubRelease = match res.json().await {
-            Ok(p) => p,
             Err(e) => {
-                let next = self.patch_state(Some(app), |s| {
-                    s.status = if silent { "idle" } else { "error" }.to_string();
-                    s.message = if silent {
-                        String::new()
-                    } else {
-                        format!("解析版本信息失败：{e}")
-                    };
-                });
-                return ActionResult {
-                    ok: false,
-                    canceled: None,
-                    message: Some(e.to_string()),
-                    data: Some(next),
-                };
+                return self.fail_check(app, silent, format!("检查更新失败：{e}"));
             }
-        };
+        }
 
-        let latest_ver = payload
-            .tag_name
-            .unwrap_or_default()
-            .trim()
-            .trim_start_matches(['v', 'V'])
-            .to_string();
-        let release_url = payload
-            .html_url
-            .unwrap_or_else(|| RELEASES_PAGE_URL.to_string());
-        let release_notes = normalize_release_notes(payload.body.as_deref().unwrap_or(""));
-        let assets = payload.assets.unwrap_or_default();
+        if used_redirect_fallback {
+            let latest_web = format!("{RELEASES_PAGE_URL}/latest");
+            match self
+                .client
+                .get(&latest_web)
+                .timeout(Duration::from_secs(10))
+                .header("User-Agent", &ua)
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    let final_url = r.url().as_str().to_string();
+                    if let Some(parsed_ver) = parse_tag_from_release_url(&final_url) {
+                        latest_ver = parsed_ver;
+                        release_url = final_url;
+                        release_notes = "（API 限流自动切换直连检测，点击更新即可安装）".to_string();
+                    } else {
+                        return self.fail_check(app, silent, "未能从发布页解析最新版本号".to_string());
+                    }
+                }
+                Ok(r) => {
+                    return self.fail_check(
+                        app,
+                        silent,
+                        format!("检查更新失败：HTTP {}", r.status().as_u16()),
+                    );
+                }
+                Err(e) => {
+                    return self.fail_check(app, silent, format!("检查更新失败：{e}"));
+                }
+            }
+        }
 
+        let download_base = format!("{RELEASES_PAGE_URL}/download/v{latest_ver}");
         let mut hot_manifest: Option<HotUpdateManifest> = None;
         let mut hot_zip_url = String::new();
         let mut hot_zip_size = 0u64;
 
-        if let Some(m_asset) = assets
+        let hot_manifest_url = api_assets
             .iter()
             .find(|a| a.name.as_deref() == Some("hot-update.json"))
-        {
-            if let Some(url) = &m_asset.browser_download_url {
-                if let Ok(m_res) = self
-                    .client
-                    .get(url)
-                    .timeout(Duration::from_secs(8))
-                    .header("User-Agent", &ua)
-                    .send()
-                    .await
-                {
-                    if m_res.status().is_success() {
-                        if let Ok(parsed) = m_res.json::<HotUpdateManifest>().await {
-                            if let Some(z_asset) = assets.iter().find(|a| {
-                                a.name.as_deref() == Some(parsed.asset_name.as_str())
-                                    && a.browser_download_url.is_some()
-                            }) {
-                                hot_zip_url = z_asset.browser_download_url.clone().unwrap_or_default();
-                                hot_zip_size = parsed.size.max(z_asset.size.unwrap_or(0));
-                                hot_manifest = Some(parsed);
-                            }
+            .and_then(|a| a.browser_download_url.clone())
+            .or_else(|| {
+                if used_redirect_fallback && !latest_ver.is_empty() {
+                    Some(format!("{download_base}/hot-update.json"))
+                } else {
+                    None
+                }
+            });
+
+        if let Some(url) = hot_manifest_url {
+            if let Ok(m_res) = self
+                .client
+                .get(&url)
+                .timeout(Duration::from_secs(8))
+                .header("User-Agent", &ua)
+                .send()
+                .await
+            {
+                if m_res.status().is_success() {
+                    if let Ok(parsed) = m_res.json::<HotUpdateManifest>().await {
+                        if let Some(z_asset) = api_assets.iter().find(|a| {
+                            a.name.as_deref() == Some(parsed.asset_name.as_str())
+                                && a.browser_download_url.is_some()
+                        }) {
+                            hot_zip_url = z_asset.browser_download_url.clone().unwrap_or_default();
+                            hot_zip_size = parsed.size.max(z_asset.size.unwrap_or(0));
+                            hot_manifest = Some(parsed);
+                        } else if used_redirect_fallback && !parsed.asset_name.is_empty() {
+                            hot_zip_url = format!("{download_base}/{}", parsed.asset_name);
+                            hot_zip_size = parsed.size;
+                            hot_manifest = Some(parsed);
                         }
                     }
                 }
@@ -575,6 +642,7 @@ impl AppUpdaterService {
                     download_url: hot_zip_url,
                     size: hot_zip_size,
                 });
+                *self.pending_installer.lock().unwrap() = None;
                 let next = self.patch_state(Some(app), |s| {
                     s.status = "available".to_string();
                     s.update_mode = "hot".to_string();
@@ -586,6 +654,7 @@ impl AppUpdaterService {
                     s.transferred = 0;
                     s.total = hot_zip_size;
                     s.bytes_per_second = 0;
+                    s.can_auto_install = false;
                     s.message = format!("发现热更新版本 v{hot_ver}");
                 });
                 return ActionResult::success(next);
@@ -593,8 +662,62 @@ impl AppUpdaterService {
         }
 
         *self.pending_hot.lock().unwrap() = None;
+        *self.pending_installer.lock().unwrap() = None;
 
         if track == "full" {
+            let mut matched_installer: Option<PendingInstallerPackage> = None;
+            if let Some(platform_key) = current_installer_platform_key() {
+                let installer_manifest_url = api_assets
+                    .iter()
+                    .find(|a| a.name.as_deref() == Some("installer-manifest.json"))
+                    .and_then(|a| a.browser_download_url.clone())
+                    .or_else(|| {
+                        if used_redirect_fallback && !latest_ver.is_empty() {
+                            Some(format!("{download_base}/installer-manifest.json"))
+                        } else {
+                            None
+                        }
+                    });
+
+                if let Some(url) = installer_manifest_url {
+                    if let Ok(im_res) = self
+                        .client
+                        .get(&url)
+                        .timeout(Duration::from_secs(8))
+                        .header("User-Agent", &ua)
+                        .send()
+                        .await
+                    {
+                        if im_res.status().is_success() {
+                            if let Ok(im) = im_res.json::<InstallerManifest>().await {
+                                if let Some(info) = im.assets.get(platform_key) {
+                                    if !info.asset_name.is_empty() && !info.sha256.trim().is_empty() {
+                                        let asset_url = api_assets
+                                            .iter()
+                                            .find(|a| a.name.as_deref() == Some(info.asset_name.as_str()))
+                                            .and_then(|a| a.browser_download_url.clone())
+                                            .unwrap_or_else(|| {
+                                                format!("{download_base}/{}", info.asset_name)
+                                            });
+                                        matched_installer = Some(PendingInstallerPackage {
+                                            version: latest_ver.clone(),
+                                            asset_name: info.asset_name.clone(),
+                                            sha256: info.sha256.clone(),
+                                            download_url: asset_url,
+                                            size: info.size,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let can_auto = matched_installer.is_some();
+            let installer_size = matched_installer.as_ref().map(|p| p.size).unwrap_or(0);
+            *self.pending_installer.lock().unwrap() = matched_installer;
+
             let next = self.patch_state(Some(app), |s| {
                 s.status = "available".to_string();
                 s.update_mode = "full".to_string();
@@ -604,8 +727,9 @@ impl AppUpdaterService {
                 s.release_url = release_url;
                 s.progress = 0;
                 s.transferred = 0;
-                s.total = 0;
+                s.total = installer_size;
                 s.bytes_per_second = 0;
+                s.can_auto_install = can_auto;
                 s.message = format!("发现新版本 v{latest_ver}");
             });
             return ActionResult::success(next);
@@ -622,18 +746,51 @@ impl AppUpdaterService {
             s.release_notes.clear();
             s.release_url = release_url;
             s.progress = 0;
+            s.can_auto_install = false;
             s.message = "当前已是最新版本".to_string();
         });
         ActionResult::success(next)
     }
 
+    fn fail_check(&self, app: &AppHandle, silent: bool, message: String) -> ActionResult<UpdateState> {
+        if silent {
+            let next = self.patch_state(Some(app), |s| {
+                s.status = "idle".to_string();
+                s.message.clear();
+            });
+            return ActionResult {
+                ok: false,
+                canceled: None,
+                message: Some(message),
+                data: Some(next),
+            };
+        }
+        let next = self.patch_state(Some(app), |s| {
+            s.status = "error".to_string();
+            s.message = message.clone();
+        });
+        ActionResult {
+            ok: false,
+            canceled: None,
+            message: Some(message),
+            data: Some(next),
+        }
+    }
+
     pub async fn download_update(&self, app: &AppHandle) -> ActionResult<UpdateState> {
-        let pending = self.pending_hot.lock().unwrap().clone();
+        let pending_hot = self.pending_hot.lock().unwrap().clone();
+        let pending_installer = self.pending_installer.lock().unwrap().clone();
         let mode = self.state.lock().unwrap().update_mode.clone();
 
         if mode == "hot" {
-            if let Some(pkg) = pending {
+            if let Some(pkg) = pending_hot {
                 return self.apply_hot_update(app, pkg).await;
+            }
+        }
+
+        if mode == "full" {
+            if let Some(pkg) = pending_installer {
+                return self.download_full_installer(app, pkg).await;
             }
         }
 
@@ -645,6 +802,219 @@ impl AppUpdaterService {
         };
         let _ = app.opener().open_url(target, None::<&str>);
         ActionResult::success(self.get_state())
+    }
+
+    async fn download_full_installer(
+        &self,
+        app: &AppHandle,
+        pkg: PendingInstallerPackage,
+    ) -> ActionResult<UpdateState> {
+        let cur_ver = self.state.lock().unwrap().current_version.clone();
+        self.patch_state(Some(app), |s| {
+            s.status = "downloading".to_string();
+            s.update_mode = "full".to_string();
+            s.progress = 0;
+            s.transferred = 0;
+            s.total = pkg.size;
+            s.bytes_per_second = 0;
+            s.message = format!("正在从 GitHub 下载 v{} 安装包...", pkg.version);
+        });
+
+        let res = match self
+            .client
+            .get(&pkg.download_url)
+            .timeout(Duration::from_secs(300))
+            .header("User-Agent", format!("ProjectArchiveVault/{cur_ver}"))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let next = self.patch_state(Some(app), |s| {
+                    s.status = "error".to_string();
+                    s.message = format!("安装包下载失败：{e}");
+                });
+                return ActionResult::err(next.message);
+            }
+        };
+
+        if !res.status().is_success() {
+            let next = self.patch_state(Some(app), |s| {
+                s.status = "error".to_string();
+                s.message = format!("安装包下载失败 (HTTP {})", res.status().as_u16());
+            });
+            return ActionResult::err(next.message);
+        }
+
+        let work_dir = std::env::temp_dir().join("project-archive-vault-updater");
+        if let Err(e) = fs::create_dir_all(&work_dir) {
+            let next = self.patch_state(Some(app), |s| {
+                s.status = "error".to_string();
+                s.message = format!("创建临时下载目录失败：{e}");
+            });
+            return ActionResult::err(next.message);
+        }
+
+        let part_path = work_dir.join(format!("{}.part", pkg.asset_name));
+        let final_path = work_dir.join(&pkg.asset_name);
+        let _ = fs::remove_file(&part_path);
+        let mut file = match fs::File::create(&part_path) {
+            Ok(f) => f,
+            Err(e) => {
+                let next = self.patch_state(Some(app), |s| {
+                    s.status = "error".to_string();
+                    s.message = format!("创建安装包文件失败：{e}");
+                });
+                return ActionResult::err(next.message);
+            }
+        };
+
+        let total = res.content_length().unwrap_or(pkg.size);
+        let mut hasher = Sha256::new();
+        let mut transferred = 0u64;
+        let started = Instant::now();
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+        let mut stream = res.bytes_stream();
+        while let Some(item) = stream.next().await {
+            let chunk = match item {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = fs::remove_file(&part_path);
+                    let next = self.patch_state(Some(app), |s| {
+                        s.status = "error".to_string();
+                        s.message = format!("安装包下载中断：{e}");
+                    });
+                    return ActionResult::err(next.message);
+                }
+            };
+            if let Err(e) = file.write_all(&chunk) {
+                let _ = fs::remove_file(&part_path);
+                let next = self.patch_state(Some(app), |s| {
+                    s.status = "error".to_string();
+                    s.message = format!("写入安装包失败：{e}");
+                });
+                return ActionResult::err(next.message);
+            }
+            hasher.update(&chunk);
+            transferred += chunk.len() as u64;
+            if last_emit.elapsed() >= Duration::from_millis(120) {
+                last_emit = Instant::now();
+                let pct = if total > 0 {
+                    ((transferred as f64 / total as f64) * 100.0).min(99.0).round() as u8
+                } else {
+                    50
+                };
+                let speed = ((transferred as f64) / started.elapsed().as_secs_f64().max(0.1))
+                    .round() as u64;
+                self.patch_state(Some(app), |s| {
+                    s.status = "downloading".to_string();
+                    s.progress = pct;
+                    s.transferred = transferred;
+                    s.total = total;
+                    s.bytes_per_second = speed;
+                    s.message = format!("正在下载安装包 ({pct}%)...");
+                });
+            }
+        }
+        drop(file);
+
+        let actual_hex = hex::encode(hasher.finalize());
+        let expected_hex = pkg.sha256.trim().to_lowercase();
+        if expected_hex.is_empty() || actual_hex != expected_hex {
+            let _ = fs::remove_file(&part_path);
+            let next = self.patch_state(Some(app), |s| {
+                s.status = "error".to_string();
+                s.message = format!("安装包 SHA-256 校验失败（期望 {expected_hex}，实际 {actual_hex}）");
+            });
+            return ActionResult::err(next.message);
+        }
+
+        let _ = fs::remove_file(&final_path);
+        if let Err(e) = fs::rename(&part_path, &final_path) {
+            let _ = fs::remove_file(&part_path);
+            let next = self.patch_state(Some(app), |s| {
+                s.status = "error".to_string();
+                s.message = format!("保存安装包失败：{e}");
+            });
+            return ActionResult::err(next.message);
+        }
+
+        *self.downloaded_installer_path.lock().unwrap() = Some(final_path);
+        let next = self.patch_state(Some(app), |s| {
+            s.status = "downloaded".to_string();
+            s.update_mode = "full".to_string();
+            s.progress = 100;
+            s.transferred = transferred;
+            s.total = total.max(transferred);
+            s.can_auto_install = true;
+            s.message = "安装包校验通过，点击下方按钮即可完成升级".to_string();
+        });
+        ActionResult::success(next)
+    }
+
+    pub fn install_downloaded_update(&self, app: &AppHandle) -> ActionResult<()> {
+        let installer_opt = self.downloaded_installer_path.lock().unwrap().clone();
+        let Some(installer_path) = installer_opt.filter(|p| p.exists()) else {
+            let url = self.state.lock().unwrap().release_url.clone();
+            let target = if url.is_empty() {
+                RELEASES_PAGE_URL.to_string()
+            } else {
+                url
+            };
+            let _ = app.opener().open_url(target, None::<&str>);
+            return ActionResult::err("未找到已下载的安装包，已为您打开发布下载页");
+        };
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+            let installer_esc = installer_path.to_string_lossy().replace('\'', "''");
+            let current_exe_esc = std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\'', "''"))
+                .unwrap_or_default();
+
+            let script = if current_exe_esc.is_empty() {
+                format!(
+                    "Start-Sleep -Seconds 1; Start-Process -FilePath '{installer_esc}' -ArgumentList '/S' -Wait"
+                )
+            } else {
+                format!(
+                    "Start-Sleep -Seconds 1; Start-Process -FilePath '{installer_esc}' -ArgumentList '/S' -Wait; if (Test-Path '{current_exe_esc}') {{ Start-Process -FilePath '{current_exe_esc}' }}"
+                )
+            };
+
+            match std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+            {
+                Ok(_) => {
+                    app.exit(0);
+                    return ActionResult::empty_ok();
+                }
+                Err(e) => {
+                    return ActionResult::err(format!("启动安装程序失败：{e}"));
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            match std::process::Command::new("open").arg(&installer_path).spawn() {
+                Ok(_) => ActionResult::empty_ok(),
+                Err(e) => ActionResult::err(format!("打开安装包镜像失败：{e}")),
+            }
+        }
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = app.opener().open_path(installer_path.to_string_lossy().as_ref(), None::<&str>);
+            ActionResult::empty_ok()
+        }
     }
 
     async fn apply_hot_update(
@@ -770,11 +1140,6 @@ impl AppUpdaterService {
             s.message = format!("已热更新至 v{}", pkg.version);
         });
 
-        // 触发主窗口重载（Tauri 2 页面由 custom protocol / 磁盘热更目录接管）
-        if let Some(win) = tauri::Manager::get_webview_window(app, "main") {
-            let _ = win.eval("window.location.reload()");
-        }
-
         ActionResult::success(next)
     }
 
@@ -886,5 +1251,36 @@ mod tests {
         assert!(extract_hot_zip_safely(&evil_buf, &base.join("evil"), &evil_sha).is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_redirect_tag_parse_and_installer_manifest() {
+        assert_eq!(
+            parse_tag_from_release_url(
+                "https://github.com/qianxiaer/project-archive-vault/releases/tag/v2.1.0"
+            ),
+            Some("2.1.0".to_string())
+        );
+        assert_eq!(
+            parse_tag_from_release_url("https://github.com/qianxiaer/project-archive-vault/releases"),
+            None
+        );
+
+        let raw = r#"{
+          "version": "2.1.0",
+          "assets": {
+            "windows-x64": {
+              "assetName": "ProjectArchiveVault-Setup-2.1.0-x64.exe",
+              "sha256": "deadbeef",
+              "size": 3162510
+            }
+          }
+        }"#;
+        let parsed: InstallerManifest = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.version, "2.1.0");
+        assert_eq!(
+            parsed.assets.get("windows-x64").unwrap().asset_name,
+            "ProjectArchiveVault-Setup-2.1.0-x64.exe"
+        );
     }
 }

@@ -71,7 +71,11 @@ const trackBadge = computed(() => {
     }
     return '轻量热更新'
   }
-  return s.canAutoInstall ? '差分安装包' : '完整安装包'
+  if (s.canAutoInstall && s.total > 0) {
+    const mb = (s.total / 1024 / 1024).toFixed(1)
+    return `安装包 · ${mb} MB`
+  }
+  return s.canAutoInstall ? '应用内安装包' : '完整安装包'
 })
 
 const formattedNotes = computed(() => {
@@ -86,8 +90,12 @@ const formattedNotes = computed(() => {
 const primaryActionLabel = computed(() => {
   const s = props.updateState
   if (!s) return '立即更新'
-  if (s.status === 'downloading' || s.status === 'applying') return '正在同步更新...'
-  if (s.status === 'downloaded') return '立即重启并更新'
+  if (s.status === 'downloading' || s.status === 'applying') {
+    return s.updateMode === 'full' ? `正在下载 (${s.progress}%)` : '正在同步更新...'
+  }
+  if (s.status === 'downloaded') {
+    return s.platform === 'darwin' ? '打开安装镜像' : '立即重启并更新'
+  }
   if (s.updateMode === 'hot') return '一键热更新'
   if (s.canAutoInstall) return '一键下载更新'
   return '前往下载安装包'
@@ -183,6 +191,9 @@ function handlePrimaryClick(): void {
             </template>
             <template v-else-if="updateState.status === 'applying'">
               正在校验 SHA-256 并热部署界面（已用时 {{ elapsedSeconds }}s）...
+            </template>
+            <template v-else-if="updateState.updateMode === 'full'">
+              {{ updateState.message || `正在从 GitHub 下载安装包（已用时 ${elapsedSeconds}s）...` }}
             </template>
             <template v-else>
               正在从 GitHub 拉取并同步安装（已用时 {{ elapsedSeconds }}s）...

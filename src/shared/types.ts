@@ -142,6 +142,18 @@ export interface ActionResult<T = unknown> {
   data?: T
 }
 
+export interface OrphanAssetsScanResult {
+  totalFiles: number
+  orphanCount: number
+  orphanBytes: number
+  files: string[]
+}
+
+export interface OrphanAssetsCleanupResult {
+  deletedCount: number
+  freedBytes: number
+}
+
 export interface SaveImageInput {
   dataBase64: string
   mimeType: string
@@ -265,6 +277,8 @@ export interface VaultApi {
   openDataDir: () => Promise<ActionResult>
 
   saveImage: (input: SaveImageInput) => Promise<string>
+  scanOrphanAssets: () => Promise<ActionResult<OrphanAssetsScanResult>>
+  cleanupOrphanAssets: () => Promise<ActionResult<OrphanAssetsCleanupResult>>
   exportBackupZip: () => Promise<ActionResult<{ filePath: string }>>
   importBackupZip: () => Promise<ActionResult<{ count: number }>>
   exportProjectMarkdown: (id: string) => Promise<ActionResult<{ filePath: string }>>
@@ -286,6 +300,7 @@ export interface VaultApi {
   checkForUpdates: () => Promise<ActionResult<UpdateState>>
   downloadUpdate: () => Promise<ActionResult<UpdateState>>
   installUpdate: () => Promise<ActionResult>
+  confirmHotUpdateBoot?: () => Promise<void>
   ignoreUpdateVersion: (version: string) => Promise<UpdateState>
   clearIgnoredUpdateVersion: () => Promise<UpdateState>
   openReleasePage: (targetUrl?: string) => Promise<ActionResult>
@@ -295,4 +310,6 @@ export interface VaultApi {
   toggleMaximizeWindow?: () => Promise<boolean>
   isWindowMaximized?: () => Promise<boolean>
   closeWindow?: () => Promise<void>
+  showWindow?: () => Promise<void>
+  onWindowMaximizedChange?: (listener: (isMaximized: boolean) => void) => () => void
 }

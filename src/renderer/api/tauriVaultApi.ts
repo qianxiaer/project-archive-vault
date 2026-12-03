@@ -114,6 +114,8 @@ export function installTauriVaultApi(): void {
       const rawUrl = await invoke<string>('assets_save_image', { input })
       return toDisplayAssetUrls(rawUrl)
     },
+    scanOrphanAssets: () => invoke('assets_scan_orphans'),
+    cleanupOrphanAssets: () => invoke('assets_cleanup_orphans'),
 
     exportBackupZip: () => invoke('backup_export_zip'),
     importBackupZip: () => invoke('backup_import_zip'),
@@ -159,6 +161,7 @@ export function installTauriVaultApi(): void {
     checkForUpdates: () => invoke('updater_check'),
     downloadUpdate: () => invoke('updater_download'),
     installUpdate: () => invoke('updater_install'),
+    confirmHotUpdateBoot: () => invoke('updater_confirm_boot'),
     ignoreUpdateVersion: (version: string) =>
       invoke('updater_ignore_version', { version }),
     clearIgnoredUpdateVersion: () => invoke('updater_clear_ignored_version'),
@@ -170,7 +173,10 @@ export function installTauriVaultApi(): void {
     minimizeWindow: () => invoke('window_minimize'),
     toggleMaximizeWindow: () => invoke('window_toggle_maximize'),
     isWindowMaximized: () => invoke('window_is_maximized'),
-    closeWindow: () => invoke('window_close')
+    closeWindow: () => invoke('window_close'),
+    showWindow: () => invoke('window_show'),
+    onWindowMaximizedChange: (listener: (isMaximized: boolean) => void) =>
+      createSafeEventSubscriber<boolean>('window:maximized-changed', listener)
   }
 
   window.vaultApi = api
