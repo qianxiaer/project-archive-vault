@@ -39,8 +39,17 @@ export function registerIpcHandlers(deps: {
   aiService: AiService
   updaterService: AppUpdaterService
   wasmPath: string
+  onThemeChanged?: (mode: ThemeMode) => void
 }): void {
-  const { getWindow, configService, vaultDb, aiService, updaterService, wasmPath } = deps
+  const {
+    getWindow,
+    configService,
+    vaultDb,
+    aiService,
+    updaterService,
+    wasmPath,
+    onThemeChanged
+  } = deps
 
   ipcMain.handle('projects:list', (_e, filter: ProjectFilter) => vaultDb.listProjects(filter))
   ipcMain.handle('projects:get', (_e, id: string) => vaultDb.getProject(id))
@@ -155,7 +164,11 @@ export function registerIpcHandlers(deps: {
   })
 
   ipcMain.handle('settings:get', () => configService.getSettings())
-  ipcMain.handle('settings:setTheme', (_e, theme: ThemeMode) => configService.setTheme(theme))
+  ipcMain.handle('settings:setTheme', (_e, theme: ThemeMode) => {
+    const updated = configService.setTheme(theme)
+    onThemeChanged?.(updated.theme)
+    return updated
+  })
   ipcMain.handle('settings:changeDataDir', async (_e, newDir: string, migrateExisting: boolean) => {
     const changed = configService.changeDataDir(newDir, migrateExisting)
     if (!changed.ok || !changed.settings) {

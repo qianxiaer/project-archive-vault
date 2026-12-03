@@ -42,6 +42,8 @@ const showSettings = ref(false)
 const settings = ref<AppSettings | null>(null)
 const updateState = ref<UpdateState | null>(null)
 const updateBannerDismissed = ref(false)
+const isMacClient =
+  typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent)
 let lastAlertedUpdateVer = ''
 let stopUpdateListener: (() => void) | null = null
 
@@ -359,6 +361,33 @@ async function handleBannerOpenRelease(): Promise<void> {
   await window.vaultApi.openReleasePage(updateState.value?.releaseUrl)
 }
 
+async function handleManualCheckUpdates(): Promise<void> {
+  const current = updateState.value
+  if (current && (current.status === 'available' || current.status === 'downloaded')) {
+    if (current.ignoredVersion && current.ignoredVersion === current.latestVersion) {
+      updateState.value = await window.vaultApi.clearIgnoredUpdateVersion()
+    }
+    updateBannerDismissed.value = false
+    return
+  }
+
+  const res = await window.vaultApi.checkForUpdates()
+  if (!res.ok) {
+    showToast(res.message || '检查更新失败，请检查网络连接', 'error')
+    return
+  }
+  const next = res.data
+  if (!next) return
+  if (next.status === 'available' || next.status === 'downloaded') {
+    if (next.ignoredVersion && next.ignoredVersion === next.latestVersion) {
+      updateState.value = await window.vaultApi.clearIgnoredUpdateVersion()
+    }
+    updateBannerDismissed.value = false
+  } else if (next.status === 'not-available') {
+    showToast(`当前已是最新版本 v${next.currentVersion}`, 'success')
+  }
+}
+
 onMounted(async () => {
   const [loadedSettings, initialUpdate] = await Promise.all([
     window.vaultApi.getSettings(),
@@ -396,72 +425,97 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="h-screen w-screen flex overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
-    <!-- 左栏导航 -->
-    <Sidebar
-      v-show="!focusMode"
-      :stats="stats"
-      :filter="filter"
-      :is-dark="isDark"
-      :view-mode="viewMode"
-      @create="createProject"
-      @select-dashboard="selectDashboard"
-      @select-scope="selectScope"
-      @select-status="selectStatus"
-      @select-tag="selectTag"
-      @open-settings="showSettings = true"
-      @toggle-theme="toggleQuickTheme"
-    />
+  <div class="h-screen w-screen flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+    <!-- 无边框一体化拖拽顶栏 -->
+    <header
+      class="app-drag h-9 shrink-0 flex items-center justify-between border-b border-slate-200/70 dark:border-slate-800/80 bg-slate-50 dark:bg-slate-950 select-none"
+      :class="
+        updateState?.platform === 'darwin' || isMacClient
+          ? 'pl-[76px] pr-4'
+          : 'pl-3.5 pr-[140px]'
+      "
+    >
+      <div class="flex items-center gap-2 min-w-0">
+        <span class="text-xs font-semibold tracking-tight text-slate-700 dark:text-slate-200 truncate">
+          项目档案库
+        </span>
+        <span
+          class="px-1.5 py-0.5 rounded text-[10px] font-mono bg-slate-200/70 dark:bg-slate-800 text-slate-500 dark:text-slate-400"
+        >
+          v{{ updateState?.currentVersion || '1.0.2' }}
+        </span>
+      </div>
+    </header>
 
-    <!-- 数据总览大屏模式 -->
-    <DashboardView
-      v-if="viewMode === 'dashboard'"
-      :data="dashboardData"
-      :loading="dashboardLoading"
-      @refresh="refreshDashboard"
-      @create="createProject"
-      @enter-workspace="selectScope('all')"
-      @open-project="openProjectFromDashboard"
-      @filter-scope="selectScope"
-      @filter-status="selectStatus"
-      @filter-tag="selectTag"
-      @open-location="openLocationFromDashboard"
-    />
-
-    <!-- 三栏档案管理与编辑模式 -->
-    <template v-else>
-      <!-- 中栏列表 -->
-      <ProjectList
+    <div class="flex-1 min-h-0 flex overflow-hidden">
+      <!-- 左栏导航 -->
+      <Sidebar
         v-show="!focusMode"
-        ref="projectListRef"
-        :projects="projects"
-        :selected-id="selectedId"
+        :stats="stats"
         :filter="filter"
-        :loading="loading"
-        @select="selectProject"
-        @update:keyword="onKeywordChange"
-        @update:sort-by="onSortByChange"
+        :is-dark="isDark"
+        :view-mode="viewMode"
         @create="createProject"
-        @empty-trash="requestEmptyTrash"
+        @select-dashboard="selectDashboard"
+        @select-scope="selectScope"
+        @select-status="selectStatus"
+        @select-tag="selectTag"
+        @open-settings="showSettings = true"
+        @toggle-theme="toggleQuickTheme"
       />
 
-      <!-- 右栏详情与富文本编辑器 -->
-      <ProjectDetail
-        ref="projectDetailRef"
-        :project="selectedProject"
-        :available-tags="availableTags"
-        :focus-mode="focusMode"
-        :has-ai-key="Boolean(settings?.ai?.hasApiKey)"
-        @saved="onProjectSaved"
-        @toggle-pin="togglePin"
-        @soft-delete="softDelete"
-        @restore="restoreProject"
-        @hard-delete="requestHardDelete"
-        @toggle-focus="focusMode = !focusMode"
-        @open-settings="showSettings = true"
-        @notify="showToast($event.message, $event.type)"
+      <!-- 数据总览大屏模式 -->
+      <DashboardView
+        v-if="viewMode === 'dashboard'"
+        :data="dashboardData"
+        :loading="dashboardLoading"
+        :update-state="updateState"
+        @refresh="refreshDashboard"
+        @check-updates="handleManualCheckUpdates"
+        @create="createProject"
+        @enter-workspace="selectScope('all')"
+        @open-project="openProjectFromDashboard"
+        @filter-scope="selectScope"
+        @filter-status="selectStatus"
+        @filter-tag="selectTag"
+        @open-location="openLocationFromDashboard"
       />
-    </template>
+
+      <!-- 三栏档案管理与编辑模式 -->
+      <template v-else>
+        <!-- 中栏列表 -->
+        <ProjectList
+          v-show="!focusMode"
+          ref="projectListRef"
+          :projects="projects"
+          :selected-id="selectedId"
+          :filter="filter"
+          :loading="loading"
+          @select="selectProject"
+          @update:keyword="onKeywordChange"
+          @update:sort-by="onSortByChange"
+          @create="createProject"
+          @empty-trash="requestEmptyTrash"
+        />
+
+        <!-- 右栏详情与富文本编辑器 -->
+        <ProjectDetail
+          ref="projectDetailRef"
+          :project="selectedProject"
+          :available-tags="availableTags"
+          :focus-mode="focusMode"
+          :has-ai-key="Boolean(settings?.ai?.hasApiKey)"
+          @saved="onProjectSaved"
+          @toggle-pin="togglePin"
+          @soft-delete="softDelete"
+          @restore="restoreProject"
+          @hard-delete="requestHardDelete"
+          @toggle-focus="focusMode = !focusMode"
+          @open-settings="showSettings = true"
+          @notify="showToast($event.message, $event.type)"
+        />
+      </template>
+    </div>
 
     <!-- 设置与备份弹窗 -->
     <SettingsModal

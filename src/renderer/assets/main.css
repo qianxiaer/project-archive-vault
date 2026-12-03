@@ -11,6 +11,15 @@
   }
 }
 
+/* 无边框一体顶栏窗口拖拽区域 */
+.app-drag {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
 /* 自定义细滚动条 */
 ::-webkit-scrollbar {
   width: 6px;

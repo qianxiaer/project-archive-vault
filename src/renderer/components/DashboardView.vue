@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import {
   AlertCircle,
   ArrowRight,
+  ArrowUpCircle,
   Briefcase,
   CheckCircle2,
   CheckSquare,
@@ -12,6 +13,7 @@ import {
   Image as ImageIcon,
   Layers,
   Link2,
+  Loader2,
   Pin,
   Plus,
   RefreshCw,
@@ -22,16 +24,19 @@ import {
 import type {
   DashboardData,
   ProjectFilter,
-  ProjectStatus
+  ProjectStatus,
+  UpdateState
 } from '../../shared/types'
 
 const props = defineProps<{
   data: DashboardData | null
   loading?: boolean
+  updateState?: UpdateState | null
 }>()
 
 const emit = defineEmits<{
   (e: 'refresh'): void
+  (e: 'check-updates'): void
   (e: 'create'): void
   (e: 'enter-workspace'): void
   (e: 'open-project', id: string): void
@@ -241,6 +246,56 @@ function formatDateShort(iso: string): string {
         </div>
 
         <div class="flex items-center gap-2">
+          <button
+            type="button"
+            :disabled="
+              updateState?.status === 'checking' ||
+              updateState?.status === 'downloading' ||
+              updateState?.status === 'applying'
+            "
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs transition-colors disabled:opacity-60"
+            :class="
+              updateState?.status === 'downloaded'
+                ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-medium'
+                : updateState?.status === 'available'
+                  ? 'border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-medium'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            "
+            @click="emit('check-updates')"
+          >
+            <Loader2
+              v-if="
+                updateState?.status === 'checking' ||
+                updateState?.status === 'downloading' ||
+                updateState?.status === 'applying'
+              "
+              class="w-3.5 h-3.5 animate-spin text-indigo-500"
+            />
+            <ArrowUpCircle
+              v-else
+              class="w-3.5 h-3.5"
+              :class="
+                updateState?.status === 'downloaded'
+                  ? 'text-emerald-500'
+                  : updateState?.status === 'available'
+                    ? 'text-indigo-500'
+                    : 'text-slate-500 dark:text-slate-400'
+              "
+            />
+            <span v-if="updateState?.status === 'checking'">检查中...</span>
+            <span v-else-if="updateState?.status === 'downloading' || updateState?.status === 'applying'">
+              更新中...
+            </span>
+            <span v-else-if="updateState?.status === 'downloaded'">
+              重启更新 v{{ updateState.latestVersion }}
+            </span>
+            <span v-else-if="updateState?.status === 'available'" class="inline-flex items-center gap-1.5">
+              <span>发现新版 v{{ updateState.latestVersion }}</span>
+              <span class="w-1.5 h-1.5 rounded-full bg-indigo-500 animate-pulse" />
+            </span>
+            <span v-else>检查更新</span>
+          </button>
+
           <button
             type="button"
             :disabled="loading"

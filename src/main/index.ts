@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { app, BrowserWindow, dialog, Menu, net, protocol, shell } from 'electron'
+import { app, BrowserWindow, dialog, Menu, nativeTheme, net, protocol, shell } from 'electron'
+import type { ThemeMode } from '../shared/types'
 import { registerIpcHandlers } from './ipc'
 import { AiService } from './services/ai'
 import { resolveVaultAssetFilePath } from './services/assets'
@@ -57,6 +58,32 @@ let mainWindow: BrowserWindow | null = null
 let vaultDb: VaultDatabase | null = null
 let updaterService: AppUpdaterService | null = null
 let loadingHotRenderer = false
+let currentThemeMode: ThemeMode = 'light'
+
+function resolveDarkMode(mode: ThemeMode): boolean {
+  return mode === 'dark' || (mode === 'system' && nativeTheme.shouldUseDarkColors)
+}
+
+function applyWindowTheme(win: BrowserWindow | null, mode: ThemeMode): void {
+  nativeTheme.themeSource = mode
+  const dark = resolveDarkMode(mode)
+  const bg = dark ? '#020617' : '#f8fafc'
+  const symbol = dark ? '#cbd5e1' : '#334155'
+
+  if (!win || win.isDestroyed()) return
+  win.setBackgroundColor(bg)
+  if (process.platform === 'win32' && typeof win.setTitleBarOverlay === 'function') {
+    try {
+      win.setTitleBarOverlay({
+        color: bg,
+        symbolColor: symbol,
+        height: 36
+      })
+    } catch {
+      // 忽略部分旧系统窗口覆盖层更新异常
+    }
+  }
+}
 
 function loadRendererPage(hotIndexHtmlPath?: string): void {
   if (!mainWindow || mainWindow.isDestroyed()) return
@@ -96,6 +123,15 @@ if (!gotLock) {
       Menu.setApplicationMenu(null)
 
       const configService = new ConfigService()
+      currentThemeMode = configService.getSettings().theme
+      applyWindowTheme(null, currentThemeMode)
+
+      nativeTheme.on('updated', () => {
+        if (currentThemeMode === 'system') {
+          applyWindowTheme(mainWindow, currentThemeMode)
+        }
+      })
+
       const aiService = new AiService()
       updaterService = new AppUpdaterService(() => mainWindow, configService, (indexHtmlPath) => {
         loadRendererPage(indexHtmlPath)
@@ -118,7 +154,11 @@ if (!gotLock) {
         vaultDb,
         aiService,
         updaterService,
-        wasmPath
+        wasmPath,
+        onThemeChanged: (mode) => {
+          currentThemeMode = mode
+          applyWindowTheme(mainWindow, mode)
+        }
       })
 
       createMainWindow()
@@ -150,6 +190,11 @@ if (!gotLock) {
 
 function createMainWindow(): void {
   const iconPath = resolveAppIconPath()
+  nativeTheme.themeSource = currentThemeMode
+  const dark = resolveDarkMode(currentThemeMode)
+  const bg = dark ? '#020617' : '#f8fafc'
+  const symbol = dark ? '#cbd5e1' : '#334155'
+
   mainWindow = new BrowserWindow({
     width: 1360,
     height: 860,
@@ -157,7 +202,17 @@ function createMainWindow(): void {
     minHeight: 680,
     title: '项目档案库',
     ...(iconPath ? { icon: iconPath } : {}),
-    backgroundColor: '#f8fafc',
+    backgroundColor: bg,
+    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'hidden',
+    ...(process.platform === 'darwin'
+      ? { trafficLightPosition: { x: 14, y: 11 } }
+      : {
+          titleBarOverlay: {
+            color: bg,
+            symbolColor: symbol,
+            height: 36
+          }
+        }),
     show: false,
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),

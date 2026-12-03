@@ -1,5 +1,20 @@
 # 更新日志
 
+## v1.0.2
+
+### 主要更新
+
+- **无边框明/暗一体化顶栏**：
+  - 彻底移除 Windows 白色原生标题栏与 macOS 独立标题栏（`titleBarStyle: hidden` / `hiddenInset`），改用与界面背景无缝融合的 `36px` 一体化拖拽顶栏，支持拖动与双击最大化。
+  - 新增 `applyWindowTheme` 主题实时联动：启动及切换浅色 / 暗夜 / 跟随系统模式时自动同步更新窗口底色与 `setTitleBarOverlay` 控制按钮配色，告别暗夜模式顶部白条与启动闪白。
+- **首页「检查更新」快捷入口**：
+  - 在 `DashboardView` 顶部操作栏新增「检查更新」按钮，支持随时手动检测 GitHub 最新版本；发现新版时按钮高亮提示，点击即可一键呼出右下角悬浮更新卡片。
+
+### 安装说明
+
+- **Windows**：`ProjectArchiveVault-Setup-1.0.2.exe`（安装版）与 `ProjectArchiveVault-Portable-1.0.2.exe`（便携版）。
+- **macOS**：`ProjectArchiveVault-1.0.2-arm64.dmg`（Apple Silicon）或 `ProjectArchiveVault-1.0.2-x64.dmg`（Intel）。
+
 ## v1.0.1
 
 ### 主要更新

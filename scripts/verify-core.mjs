@@ -292,12 +292,14 @@ try {
   assert.equal(iconWidth, 1024, 'build/icon.png 宽度必须为 1024')
   assert.equal(iconHeight, 1024, 'build/icon.png 高度必须为 1024')
 
-  // 12. 验证 CHANGELOG.md 更新日志提取脚本
+  // 12. 验证 CHANGELOG.md 更新日志提取脚本（动态读取 package.json 当前版本）
+  const pkgJson = JSON.parse(fs.readFileSync(path.resolve(projectRoot, 'package.json'), 'utf-8'))
+  const currentTag = `v${pkgJson.version}`
   const notesMod = await import(
     pathToFileURL(path.resolve(projectRoot, 'scripts/extract-release-notes.mjs')).toString()
   )
-  const extractedNotes = notesMod.buildReleaseNotes('v1.0.0')
-  assert.ok(extractedNotes.includes('## 项目档案库 v1.0.0'), '发布说明必须包含版本标题')
+  const extractedNotes = notesMod.buildReleaseNotes(currentTag)
+  assert.ok(extractedNotes.includes(`## 项目档案库 ${currentTag}`), '发布说明必须包含当前版本标题')
   assert.ok(extractedNotes.includes('### 主要更新'), '发布说明必须包含主要更新章节')
 
   // 13. 验证客户端更新服务版本号比较、双轨分流与安全热更解压（含 SHA-256 与防 Zip Slip）
@@ -390,10 +392,13 @@ try {
     const { zipPath: hotZipPath, manifest: hotManifest } = hotMod.buildHotUpdateBundle({
       rendererDir: path.resolve(projectRoot, 'out/renderer'),
       outDir: hotOutDir,
-      version: '1.0.1',
-      minShellVersion: '1.0.1'
+      version: pkgJson.version,
+      minShellVersion: pkgJson.minShellVersion || pkgJson.version
     })
-    assert.ok(fs.existsSync(hotZipPath), '应生成 renderer-hotfix-1.0.1.zip')
+    assert.ok(
+      fs.existsSync(hotZipPath),
+      `应生成 renderer-hotfix-${pkgJson.version}.zip`
+    )
     assert.ok(fs.existsSync(path.join(hotOutDir, 'hot-update.json')), '应生成 hot-update.json')
     const hotZipBytes = fs.readFileSync(hotZipPath)
     const realSha = crypto.createHash('sha256').update(hotZipBytes).digest('hex')
