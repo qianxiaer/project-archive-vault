@@ -44,6 +44,7 @@ mac:
   icon: build/icon.png
   category: public.app-category.productivity
   identity: null
+  artifactName: ProjectArchiveVault-${version}-${arch}-mac.${ext}
   target:
     - target: dmg
       arch:
