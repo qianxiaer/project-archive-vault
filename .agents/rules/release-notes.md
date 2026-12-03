@@ -1,9 +1,12 @@
 # 发版与更新说明规范
 
-每次更新代码并准备发布新版本时，必须同步执行以下发版规范，确保 GitHub Release 与客户端更新提示展示结构统一的中文更新说明：
+每次更新代码并准备发布新版本时，必须同步执行以下发版规范，确保 GitHub Release 与客户端更新提示展示结构统一的中文更新说明，并正确触发双轨热更新：
 
-1. **同步更新版本号与日志**：
-   - 递增 `package.json` 的 `version`（例如 `1.0.1`）。
+1. **同步更新版本号、`minShellVersion` 与日志**：
+   - 递增 `package.json` 的 `version`（例如 `1.0.2`）。
+   - 根据改动范围维护 `package.json` 中的 `minShellVersion`：
+     - **仅修改 `src/renderer/` 前端界面与样式**：保持 `minShellVersion` 不变（例如仍为 `1.0.1`），已安装客户端将走**轻量热更轨**直接一键秒更。
+     - **修改了 `src/main/`、`src/preload/`、依赖或 Electron 版本**：将 `minShellVersion` 同步提升为新版本号，客户端将自动走**安装包轨道**提醒升级整包。
    - 在根目录 `CHANGELOG.md` 顶部新增对应版本章节（`## vX.Y.Z`），严格采用如下分级结构：
 
 ```markdown
@@ -17,5 +20,5 @@
 ```
 
 2. **触发自动发版**：
-   - 本地通过 `npm run typecheck`、`npm run build`、`node scripts/verify-core.mjs` 后提交代码并推送 `main`。
-   - 打上对应 `vX.Y.Z` 标签并推送到远端，`release.yml` 会自动提取 `CHANGELOG.md` 对应章节生成 GitHub Release 并完成 Windows + macOS 双平台打包上传。
+   - 本地通过 `npm run typecheck`、`npm run build`、`node scripts/build-hot-update.mjs`、`node scripts/verify-core.mjs` 后提交代码并推送 `main`。
+   - 打上对应 `vX.Y.Z` 标签并推送到远端，`release.yml` 会自动提取 `CHANGELOG.md` 对应章节生成 GitHub Release 并完成 Windows + macOS 双平台包及热更包上传。

@@ -56,6 +56,26 @@ function resolveAppIconPath(): string | undefined {
 let mainWindow: BrowserWindow | null = null
 let vaultDb: VaultDatabase | null = null
 let updaterService: AppUpdaterService | null = null
+let loadingHotRenderer = false
+
+function loadRendererPage(hotIndexHtmlPath?: string): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  if (process.env.ELECTRON_RENDERER_URL) {
+    loadingHotRenderer = false
+    void mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL)
+    return
+  }
+
+  const candidate = hotIndexHtmlPath || updaterService?.getActiveRendererEntry()?.indexHtmlPath
+  if (candidate && fs.existsSync(candidate)) {
+    loadingHotRenderer = true
+    void mainWindow.loadFile(candidate)
+    return
+  }
+
+  loadingHotRenderer = false
+  void mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'))
+}
 
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) {
@@ -77,7 +97,9 @@ if (!gotLock) {
 
       const configService = new ConfigService()
       const aiService = new AiService()
-      updaterService = new AppUpdaterService(() => mainWindow)
+      updaterService = new AppUpdaterService(() => mainWindow, configService, (indexHtmlPath) => {
+        loadRendererPage(indexHtmlPath)
+      })
       const wasmPath = resolveWasmPath()
       vaultDb = new VaultDatabase(configService.getDataDir(), wasmPath)
       await vaultDb.init()
@@ -161,6 +183,14 @@ function createMainWindow(): void {
 
   mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
     clearTimeout(fallbackTimer)
+    if (loadingHotRenderer) {
+      loadingHotRenderer = false
+      updaterService?.rollbackActiveHotUpdate(`页面加载失败 code=${errorCode}`)
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        void mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'))
+      }
+      return
+    }
     showWindowSafely()
     dialog.showErrorBox(
       '界面加载失败',
@@ -169,6 +199,14 @@ function createMainWindow(): void {
   })
 
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    if (loadingHotRenderer) {
+      loadingHotRenderer = false
+      updaterService?.rollbackActiveHotUpdate(`渲染异常 ${details.reason}`)
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        void mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'))
+      }
+      return
+    }
     dialog.showErrorBox('渲染进程异常退出', `原因：${details.reason}（code=${details.exitCode}）`)
   })
 
@@ -188,9 +226,5 @@ function createMainWindow(): void {
     mainWindow = null
   })
 
-  if (process.env.ELECTRON_RENDERER_URL) {
-    mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL)
-  } else {
-    mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'))
-  }
+  loadRendererPage()
 }

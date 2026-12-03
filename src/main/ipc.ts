@@ -201,6 +201,10 @@ export function registerIpcHandlers(deps: {
   ipcMain.handle('updater:check', () => updaterService.checkForUpdates(false))
   ipcMain.handle('updater:download', () => updaterService.downloadUpdate())
   ipcMain.handle('updater:install', () => updaterService.installUpdate())
+  ipcMain.handle('updater:ignoreVersion', (_e, version: string) =>
+    updaterService.ignoreVersion(version)
+  )
+  ipcMain.handle('updater:clearIgnoredVersion', () => updaterService.clearIgnoredVersion())
   ipcMain.handle('updater:openReleasePage', (_e, targetUrl?: string) =>
     updaterService.openReleasePage(targetUrl)
   )

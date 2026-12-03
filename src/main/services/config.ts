@@ -21,6 +21,7 @@ interface StoredAiConfig {
 interface StoredConfig {
   dataDir: string
   theme: ThemeMode
+  ignoredUpdateVersion?: string
   ai?: StoredAiConfig
 }
 
@@ -64,6 +65,10 @@ export class ConfigService {
             parsed.theme === 'dark' || parsed.theme === 'light' || parsed.theme === 'system'
               ? parsed.theme
               : 'light',
+          ignoredUpdateVersion:
+            typeof parsed.ignoredUpdateVersion === 'string'
+              ? parsed.ignoredUpdateVersion.trim()
+              : '',
           ai: this.normalizeAiStored(parsed.ai)
         }
       }
@@ -94,6 +99,19 @@ export class ConfigService {
   getDataDir(): string {
     this.ensureDataDirs(this.config.dataDir)
     return this.config.dataDir
+  }
+
+  getIgnoredUpdateVersion(): string {
+    return (this.config.ignoredUpdateVersion || '').trim()
+  }
+
+  setIgnoredUpdateVersion(version: string): string {
+    const clean = String(version || '')
+      .trim()
+      .replace(/^v/i, '')
+    this.config = { ...this.config, ignoredUpdateVersion: clean }
+    this.save(this.config)
+    return clean
   }
 
   private decryptStoredApiKey(): string {

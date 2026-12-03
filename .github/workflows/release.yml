@@ -84,10 +84,21 @@ jobs:
           npm run build
           node scripts/verify-core.mjs
 
+      - name: Build and upload hot-update bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        shell: bash
+        run: |
+          node scripts/build-hot-update.mjs
+          gh release upload "$TAG" release/hot-update.json release/renderer-hotfix-*.zip --clobber
+
       - name: Build and upload Windows artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx electron-builder --win --publish always
+        shell: bash
+        run: |
+          npx electron-builder --win --publish always || (echo "Retrying Windows publish in 15s..." && sleep 15 && npx electron-builder --win --publish always)
 
   build-mac:
     name: Build macOS (DMG & ZIP)
@@ -118,7 +129,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: npx electron-builder --mac --publish always
+        shell: bash
+        run: |
+          npx electron-builder --mac --publish always || (echo "Retrying macOS publish in 15s..." && sleep 15 && npx electron-builder --mac --publish always)
 
   publish:
     name: Publish Release

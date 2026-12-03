@@ -209,13 +209,30 @@ export type UpdateStatusKind =
   | 'available'
   | 'not-available'
   | 'downloading'
+  | 'applying'
   | 'downloaded'
   | 'error'
+
+export type UpdateMode = 'hot' | 'full'
+
+export interface HotUpdateManifest {
+  version: string
+  minShellVersion: string
+  assetName: string
+  sha256: string
+  size: number
+  publishedAt?: string
+}
 
 export interface UpdateState {
   status: UpdateStatusKind
   currentVersion: string
+  shellVersion: string
   latestVersion: string
+  updateMode: UpdateMode
+  hotAssetSize: number
+  ignoredVersion: string
+  isHotUpdated: boolean
   releaseNotes: string
   releaseUrl: string
   progress: number
@@ -269,6 +286,8 @@ export interface VaultApi {
   checkForUpdates: () => Promise<ActionResult<UpdateState>>
   downloadUpdate: () => Promise<ActionResult<UpdateState>>
   installUpdate: () => Promise<ActionResult>
+  ignoreUpdateVersion: (version: string) => Promise<UpdateState>
+  clearIgnoredUpdateVersion: () => Promise<UpdateState>
   openReleasePage: (targetUrl?: string) => Promise<ActionResult>
   onUpdateState: (listener: (state: UpdateState) => void) => () => void
 }

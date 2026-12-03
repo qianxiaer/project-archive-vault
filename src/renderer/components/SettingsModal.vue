@@ -162,6 +162,11 @@ async function openUpdateReleasePage(): Promise<void> {
   await window.vaultApi.openReleasePage(props.updateState?.releaseUrl)
 }
 
+async function clearIgnoredUpdate(): Promise<void> {
+  await window.vaultApi.clearIgnoredUpdateVersion()
+  emit('notify', { message: '已清除忽略记录，有新版本时将重新提示', type: 'info' })
+}
+
 async function pickNewDataDir(): Promise<void> {
   const picked = await window.vaultApi.selectDirectory(props.settings?.dataDir)
   if (!picked) return
@@ -509,8 +514,9 @@ function handleImportBackup(): void {
               版本与更新
             </h3>
             <span class="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-              v{{ updateState?.currentVersion || '1.0.0' }}
-              <template v-if="updateState?.isPortable">（便携版）</template>
+              v{{ updateState?.currentVersion || '1.0.1' }}
+              <template v-if="updateState?.isHotUpdated">（已热更新，壳 v{{ updateState.shellVersion }}）</template>
+              <template v-else-if="updateState?.isPortable">（便携版）</template>
               <template v-else-if="updateState?.platform === 'darwin'">（macOS）</template>
             </span>
           </div>
@@ -542,7 +548,7 @@ function handleImportBackup(): void {
                   <span>{{ updateState.message }}</span>
                 </span>
                 <span
-                  v-else-if="updateState.status === 'downloading'"
+                  v-else-if="updateState.status === 'downloading' || updateState.status === 'applying'"
                   class="inline-flex items-center gap-1.5 text-indigo-600 dark:text-indigo-400"
                 >
                   <Loader2 class="w-3.5 h-3.5 animate-spin" />
@@ -566,7 +572,17 @@ function handleImportBackup(): void {
 
               <div class="flex items-center gap-2 shrink-0">
                 <button
-                  v-if="updateState?.status === 'available' && updateState.canAutoInstall"
+                  v-if="updateState?.status === 'available' && updateState.updateMode === 'hot'"
+                  type="button"
+                  :disabled="updateActionBusy"
+                  class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium disabled:opacity-50"
+                  @click="startDownloadUpdate"
+                >
+                  <Sparkles class="w-3.5 h-3.5" />
+                  <span>一键热更新</span>
+                </button>
+                <button
+                  v-else-if="updateState?.status === 'available' && updateState.canAutoInstall"
                   type="button"
                   :disabled="updateActionBusy"
                   class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium disabled:opacity-50"
@@ -599,7 +615,8 @@ function handleImportBackup(): void {
                   :disabled="
                     updateActionBusy ||
                     updateState?.status === 'checking' ||
-                    updateState?.status === 'downloading'
+                    updateState?.status === 'downloading' ||
+                    updateState?.status === 'applying'
                   "
                   class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
                   @click="checkUpdates"
@@ -613,9 +630,24 @@ function handleImportBackup(): void {
               </div>
             </div>
 
+            <!-- 已忽略版本恢复提示 -->
+            <div
+              v-if="updateState?.ignoredVersion"
+              class="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400"
+            >
+              <span>已忽略版本 v{{ updateState.ignoredVersion }} 的自动弹窗</span>
+              <button
+                type="button"
+                class="text-indigo-600 dark:text-indigo-400 hover:underline"
+                @click="clearIgnoredUpdate"
+              >
+                恢复提醒
+              </button>
+            </div>
+
             <!-- 下载进度条 -->
             <div
-              v-if="updateState?.status === 'downloading'"
+              v-if="updateState?.status === 'downloading' || updateState?.status === 'applying'"
               class="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden"
             >
               <div

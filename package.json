@@ -1,6 +1,7 @@
 {
   "name": "project-archive-vault",
-  "version": "1.0.0",
+  "version": "1.0.1",
+  "minShellVersion": "1.0.1",
   "description": "项目档案库 - 本地桌面项目档案与富文本说明管理工具",
   "main": "./out/main/index.js",
   "author": "csh",
@@ -29,6 +30,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.node.json && vue-tsc --noEmit -p tsconfig.web.json",
     "build:win": "npm run build && electron-builder --win",
     "build:mac": "npm run build && electron-builder --mac",
+    "build:hot": "npm run build && node scripts/build-hot-update.mjs",
     "generate:icon": "node scripts/generate-icon.mjs"
   },
   "dependencies": {

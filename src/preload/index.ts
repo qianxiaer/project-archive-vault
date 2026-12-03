@@ -64,6 +64,9 @@ const vaultApi: VaultApi = {
   checkForUpdates: () => ipcRenderer.invoke('updater:check'),
   downloadUpdate: () => ipcRenderer.invoke('updater:download'),
   installUpdate: () => ipcRenderer.invoke('updater:install'),
+  ignoreUpdateVersion: (version: string) =>
+    ipcRenderer.invoke('updater:ignoreVersion', version),
+  clearIgnoredUpdateVersion: () => ipcRenderer.invoke('updater:clearIgnoredVersion'),
   openReleasePage: (targetUrl?: string) =>
     ipcRenderer.invoke('updater:openReleasePage', targetUrl),
   onUpdateState: (listener: (state: UpdateState) => void) => {

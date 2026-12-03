@@ -15,6 +15,7 @@ import ProjectDetail from './components/ProjectDetail.vue'
 import ProjectList from './components/ProjectList.vue'
 import SettingsModal from './components/SettingsModal.vue'
 import Sidebar from './components/Sidebar.vue'
+import UpdateBanner from './components/UpdateBanner.vue'
 import { useTheme } from './composables/useTheme'
 import { useToast } from './composables/useToast'
 
@@ -40,8 +41,23 @@ const focusMode = ref(false)
 const showSettings = ref(false)
 const settings = ref<AppSettings | null>(null)
 const updateState = ref<UpdateState | null>(null)
-let notifiedUpdateVersion = ''
+const updateBannerDismissed = ref(false)
+let lastAlertedUpdateVer = ''
 let stopUpdateListener: (() => void) | null = null
+
+const isUpdateBannerVisible = computed(() => {
+  const s = updateState.value
+  if (!s) return false
+  if (s.status === 'downloading' || s.status === 'applying' || s.status === 'downloaded') {
+    return true
+  }
+  if (s.status === 'available' && s.latestVersion) {
+    if (updateBannerDismissed.value) return false
+    if (s.ignoredVersion && s.ignoredVersion === s.latestVersion) return false
+    return true
+  }
+  return false
+})
 
 const stats = ref<ProjectStats>({
   all: 0,
@@ -320,6 +336,29 @@ function handleBeforeUnload(): void {
   void projectDetailRef.value?.flushSave()
 }
 
+async function handleBannerUpdateNow(): Promise<void> {
+  const res = await window.vaultApi.downloadUpdate()
+  if (!res.ok && res.message) {
+    showToast(res.message, 'error')
+  }
+}
+
+async function handleBannerInstallNow(): Promise<void> {
+  const res = await window.vaultApi.installUpdate()
+  if (!res.ok && res.message) {
+    showToast(res.message, 'error')
+  }
+}
+
+async function handleBannerIgnore(version: string): Promise<void> {
+  updateState.value = await window.vaultApi.ignoreUpdateVersion(version)
+  showToast(`已忽略版本 v${version}，后续可在设置中恢复提示`, 'info')
+}
+
+async function handleBannerOpenRelease(): Promise<void> {
+  await window.vaultApi.openReleasePage(updateState.value?.releaseUrl)
+}
+
 onMounted(async () => {
   const [loadedSettings, initialUpdate] = await Promise.all([
     window.vaultApi.getSettings(),
@@ -331,9 +370,9 @@ onMounted(async () => {
 
   stopUpdateListener = window.vaultApi.onUpdateState((next) => {
     updateState.value = next
-    if (next.status === 'available' && next.latestVersion && notifiedUpdateVersion !== next.latestVersion) {
-      notifiedUpdateVersion = next.latestVersion
-      showToast(`发现新版本 v${next.latestVersion}，可在设置中查看或更新`, 'info', 4500)
+    if (next.status === 'available' && next.latestVersion && lastAlertedUpdateVer !== next.latestVersion) {
+      lastAlertedUpdateVer = next.latestVersion
+      updateBannerDismissed.value = false
     }
   })
 
@@ -449,8 +488,22 @@ onBeforeUnmount(() => {
       @cancel="confirmState.visible = false"
     />
 
+    <!-- 右下角悬浮一键更新卡片 -->
+    <UpdateBanner
+      :update-state="updateState"
+      :dismissed-for-session="updateBannerDismissed"
+      @dismiss="updateBannerDismissed = true"
+      @update-now="handleBannerUpdateNow"
+      @install-now="handleBannerInstallNow"
+      @ignore-version="handleBannerIgnore"
+      @open-release="handleBannerOpenRelease"
+    />
+
     <!-- 全局轻提示 -->
-    <div class="fixed bottom-4 right-5 z-50 flex flex-col gap-2 pointer-events-none">
+    <div
+      class="fixed right-5 z-50 flex flex-col gap-2 pointer-events-none"
+      :class="isUpdateBannerVisible ? 'top-4' : 'bottom-4'"
+    >
       <div
         v-for="t in toasts"
         :key="t.id"

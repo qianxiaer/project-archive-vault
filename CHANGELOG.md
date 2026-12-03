@@ -1,5 +1,23 @@
 # 更新日志
 
+## v1.0.1
+
+### 主要更新
+
+- **双轨热更新引擎（渲染层热更优先 + 安装包自动兜底）**：
+  - 新增 `buildHotUpdateBundle` 打包脚本并在 CI 同步发布 `hot-update.json` 与轻量 `renderer-hotfix-*.zip`；纯前端界面改动只需拉取约数百 KB 热更包并校验 `SHA-256` 后原地重载即可生效，同时支持 Windows 安装版、便携版与 macOS 版。
+  - 当壳版本不足（`shellVersion < minShellVersion`）时自动切换至完整安装包轨道，Windows 安装版继续走 `.blockmap` 增量差分升级。
+- **右下角悬浮一键更新卡片（`UpdateBanner`）**：
+  - 检测到新版本时主动弹出悬浮提示卡片，直接展示当前与目标版本对比、中文更新说明、实时拉取同步计时与进度条。
+  - 支持「一键热更新 / 一键下载更新」、持久化「忽略此版本」（`ignoredUpdateVersion`）及底部手动下载兜底入口。
+- **热更防白屏自动回滚保护**：
+  - 新增 `rollbackActiveHotUpdate` 与安全解压路径校验（防 Zip Slip）；热更页面如遇加载失败或渲染异常将自动回退内置原始页面，确保客户端始终可用。
+
+### 安装说明
+
+- **Windows**：推荐使用 `ProjectArchiveVault-Setup-1.0.1.exe`（后续底座与热更全支持）；免安装可选 `ProjectArchiveVault-Portable-1.0.1.exe`。
+- **macOS**：Apple Silicon 芯片请下载 `arm64.dmg`，Intel 芯片请下载 `x64.dmg`；从 `v1.0.1` 起后续纯前端版本升级可在客户端内直接一键热更新。
+
 ## v1.0.0
 
 ### 主要更新

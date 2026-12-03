@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -299,39 +300,137 @@ try {
   assert.ok(extractedNotes.includes('## 项目档案库 v1.0.0'), '发布说明必须包含版本标题')
   assert.ok(extractedNotes.includes('### 主要更新'), '发布说明必须包含主要更新章节')
 
-  // 13. 验证客户端更新服务版本号比较逻辑
-  const updaterOut = path.join(tempDir, 'updater-test.mjs')
-  await esbuild({
-    entryPoints: [path.resolve(projectRoot, 'src/main/services/updater.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'node',
-    outfile: updaterOut,
-    plugins: [
-      {
-        name: 'stub-electron',
-        setup(build) {
-          build.onResolve({ filter: /^(electron|electron-updater)$/ }, (args) => ({
-            path: args.path,
-            namespace: 'stub'
-          }))
-          build.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
-            contents:
-              'export const app = { isPackaged: false, getVersion: () => "1.0.0" }; export const shell = {}; export const autoUpdater = {};',
-            loader: 'js'
-          }))
+  // 13. 验证客户端更新服务版本号比较、双轨分流与安全热更解压（含 SHA-256 与防 Zip Slip）
+  const updaterOut = path.join(projectRoot, 'scripts', '.tmp-updater-test.mjs')
+  try {
+    await esbuild({
+      entryPoints: [path.resolve(projectRoot, 'src/main/services/updater.ts')],
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      external: ['adm-zip'],
+      outfile: updaterOut,
+      plugins: [
+        {
+          name: 'stub-electron',
+          setup(build) {
+            build.onResolve({ filter: /^(electron|electron-updater)$/ }, (args) => ({
+              path: args.path,
+              namespace: 'stub'
+            }))
+            build.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
+              contents:
+                'export const app = { isPackaged: false, getVersion: () => "1.0.1", getPath: () => "" }; export const shell = {}; export const safeStorage = { isEncryptionAvailable: () => false }; export const autoUpdater = {};',
+              loader: 'js'
+            }))
+          }
         }
-      }
-    ]
-  })
-  const updaterMod = await import(pathToFileURL(updaterOut).toString())
-  assert.equal(updaterMod.compareSemver('1.0.1', '1.0.0'), 1)
-  assert.equal(updaterMod.compareSemver('v1.0.0', '1.0.0'), 0)
-  assert.equal(updaterMod.compareSemver('1.10.0', '1.2.0'), 1)
-  assert.equal(updaterMod.compareSemver('1.0.0-beta.1', '1.0.0'), -1)
+      ]
+    })
+    const updaterMod = await import(`${pathToFileURL(updaterOut).toString()}?t=${Date.now()}`)
+    assert.equal(updaterMod.compareSemver('1.0.1', '1.0.0'), 1)
+    assert.equal(updaterMod.compareSemver('v1.0.0', '1.0.0'), 0)
+    assert.equal(updaterMod.compareSemver('1.10.0', '1.2.0'), 1)
+    assert.equal(updaterMod.compareSemver('1.0.0-beta.1', '1.0.0'), -1)
+
+    assert.equal(
+      updaterMod.selectUpdateTrack({
+        shellVersion: '1.0.1',
+        effectiveVersion: '1.0.1',
+        latestVersion: '1.0.2',
+        hotManifest: {
+          version: '1.0.2',
+          minShellVersion: '1.0.1',
+          assetName: 'renderer-hotfix-1.0.2.zip',
+          sha256: 'abc',
+          size: 100
+        }
+      }),
+      'hot',
+      '壳版本满足 minShellVersion 且存在热更清单时应走热更轨'
+    )
+    assert.equal(
+      updaterMod.selectUpdateTrack({
+        shellVersion: '1.0.1',
+        effectiveVersion: '1.0.1',
+        latestVersion: '1.1.0',
+        hotManifest: {
+          version: '1.1.0',
+          minShellVersion: '1.1.0',
+          assetName: 'renderer-hotfix-1.1.0.zip',
+          sha256: 'abc',
+          size: 100
+        }
+      }),
+      'full',
+      '壳版本低于 minShellVersion 时应回落至安装包轨'
+    )
+    assert.equal(
+      updaterMod.selectUpdateTrack({
+        shellVersion: '1.0.1',
+        effectiveVersion: '1.0.2',
+        latestVersion: '1.0.2',
+        hotManifest: {
+          version: '1.0.2',
+          minShellVersion: '1.0.1',
+          assetName: 'renderer-hotfix-1.0.2.zip',
+          sha256: 'abc',
+          size: 100
+        }
+      }),
+      'none',
+      '当前生效版本已等于最新版本时应返回 none'
+    )
+
+    // 14. 验证热更打包脚本与安全解压/防篡改/防路径穿越
+    const hotMod = await import(
+      pathToFileURL(path.resolve(projectRoot, 'scripts/build-hot-update.mjs')).toString()
+    )
+    const hotOutDir = path.join(tempDir, 'hot-bundle-out')
+    const { zipPath: hotZipPath, manifest: hotManifest } = hotMod.buildHotUpdateBundle({
+      rendererDir: path.resolve(projectRoot, 'out/renderer'),
+      outDir: hotOutDir,
+      version: '1.0.1',
+      minShellVersion: '1.0.1'
+    })
+    assert.ok(fs.existsSync(hotZipPath), '应生成 renderer-hotfix-1.0.1.zip')
+    assert.ok(fs.existsSync(path.join(hotOutDir, 'hot-update.json')), '应生成 hot-update.json')
+    const hotZipBytes = fs.readFileSync(hotZipPath)
+    const realSha = crypto.createHash('sha256').update(hotZipBytes).digest('hex')
+    assert.equal(hotManifest.sha256, realSha, 'hot-update.json 的 sha256 必须与压缩包一致')
+
+    const hotExtractDir = path.join(tempDir, 'hot-extract-ok')
+    const extractedIndex = updaterMod.extractHotZipSafely(
+      hotZipBytes,
+      hotExtractDir,
+      hotManifest.sha256
+    )
+    assert.ok(fs.existsSync(extractedIndex), '安全解压后必须存在 index.html')
+
+    assert.throws(
+      () => updaterMod.extractHotZipSafely(hotZipBytes, path.join(tempDir, 'hot-bad-hash'), '0000'),
+      /SHA-256/,
+      'SHA-256 不匹配时必须拒绝解压'
+    )
+
+    const evilZip = new AdmZip()
+    evilZip.addFile('index.html', Buffer.from('<html></html>'))
+    evilZip.addFile('evil.txt', Buffer.from('pwned'))
+    const evilEntries = evilZip.getEntries()
+    evilEntries[1].entryName = '../evil.txt'
+    const evilBuf = evilZip.toBuffer()
+    const evilSha = crypto.createHash('sha256').update(evilBuf).digest('hex')
+    assert.throws(
+      () => updaterMod.extractHotZipSafely(evilBuf, path.join(tempDir, 'hot-zip-slip'), evilSha),
+      /不安全|越界/,
+      '包含 ../ 路径穿越的压缩包必须被拒绝'
+    )
+  } finally {
+    fs.rmSync(updaterOut, { force: true })
+  }
 
   console.log(
-    'CORE_VERIFY_PASSED: build artifacts, sql.js WASM, CRUD/search, soft-delete, ZIP backup, AI HTML helpers, memory slimming, icon, changelog, and updater verified.'
+    'CORE_VERIFY_PASSED: build artifacts, sql.js WASM, CRUD/search, soft-delete, ZIP backup, AI HTML helpers, memory slimming, icon, changelog, and dual-track hot updater verified.'
   )
 } finally {
   fs.rmSync(tempDir, { recursive: true, force: true })
