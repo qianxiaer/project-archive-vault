@@ -2,6 +2,8 @@
 
 本地优先的桌面项目档案与富文本说明管理工具，基于 Electron + Vue 3 + TypeScript 构建，帮助开发者集中整理工作与个人项目的位置路径、扩展链接、状态标签、富文本文档及本地截图附件。
 
+> 安装包下载：前往 [GitHub Releases](https://github.com/qianxiaer/project-archive-vault/releases) 获取 Windows 安装版与便携版。
+
 ## 核心功能
 
 - **项目档案管理**
