@@ -1,0 +1,396 @@
+use crate::models::{AiConfigUpdateInput, AiPublicConfig, AppSettings};
+use keyring::Entry;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+pub const DEFAULT_MINIMAX_BASE_URL: &str = "https://api.minimaxi.com/v1";
+pub const DEFAULT_MINIMAX_MODEL: &str = "MiniMax-M3.1-Flash";
+const KEYRING_SERVICE: &str = "com.antigravity.project-archive-vault";
+const KEYRING_USER: &str = "minimax_api_key";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct StoredAiConfig {
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api_key_plain: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredConfig {
+    data_dir: String,
+    theme: String,
+    #[serde(default)]
+    ignored_update_version: String,
+    #[serde(default)]
+    ai: StoredAiConfig,
+}
+
+#[derive(Debug, Clone)]
+pub struct AiRuntimeConfig {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+}
+
+fn mask_api_key(key: &str) -> String {
+    let clean = key.trim();
+    if clean.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.len() <= 8 {
+        return "****".to_string();
+    }
+    let prefix: String = chars[..4].iter().collect();
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    format!("{prefix}****{suffix}")
+}
+
+fn normalize_ai_stored(raw: Option<StoredAiConfig>) -> StoredAiConfig {
+    let r = raw.unwrap_or_default();
+    let base_url = if r.base_url.trim().is_empty() {
+        DEFAULT_MINIMAX_BASE_URL.to_string()
+    } else {
+        r.base_url.trim().to_string()
+    };
+    let model = if r.model.trim().is_empty() {
+        DEFAULT_MINIMAX_MODEL.to_string()
+    } else {
+        r.model.trim().to_string()
+    };
+    StoredAiConfig {
+        base_url,
+        model,
+        api_key_plain: r.api_key_plain.filter(|k| !k.trim().is_empty()),
+    }
+}
+
+fn copy_dir_files(src: &Path, dst: &Path) -> Result<(), String> {
+    if !src.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(dst).map_err(|e| format!("创建目标目录失败: {e}"))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("读取目录失败: {e}"))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            if let Some(name) = path.file_name() {
+                fs::copy(&path, dst.join(name)).map_err(|e| format!("复制文件失败: {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub struct ConfigService {
+    config_path: PathBuf,
+    default_data_dir: PathBuf,
+    use_keyring: bool,
+    inner: Mutex<StoredConfig>,
+}
+
+impl ConfigService {
+    pub fn new(app_data_dir: PathBuf) -> Self {
+        Self::with_options(app_data_dir, true)
+    }
+
+    pub fn with_options(app_data_dir: PathBuf, use_keyring: bool) -> Self {
+        let config_path = app_data_dir.join("vault-config.json");
+        let mut default_data_dir = app_data_dir.join("vault-data");
+        let mut inherited_theme = "light".to_string();
+        let mut inherited_ignored = String::new();
+        let mut inherited_ai = normalize_ai_stored(None);
+
+        // 若新目录尚无配置，检测旧 Electron 版本数据目录并自动无缝沿用
+        if !config_path.exists() {
+            if let Some(roaming) = dirs::config_dir() {
+                let legacy_root = roaming.join("project-archive-vault");
+                let legacy_cfg = legacy_root.join("vault-config.json");
+                let legacy_db = legacy_root.join("vault-data").join("archive.db");
+                if legacy_cfg.exists() {
+                    if let Ok(raw) = fs::read_to_string(&legacy_cfg) {
+                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+                            if let Some(dir) = parsed.get("dataDir").and_then(|v| v.as_str()) {
+                                if !dir.trim().is_empty() && Path::new(dir).exists() {
+                                    default_data_dir = PathBuf::from(dir);
+                                }
+                            }
+                            if let Some(t) = parsed.get("theme").and_then(|v| v.as_str()) {
+                                if matches!(t, "light" | "dark" | "system") {
+                                    inherited_theme = t.to_string();
+                                }
+                            }
+                            if let Some(ig) =
+                                parsed.get("ignoredUpdateVersion").and_then(|v| v.as_str())
+                            {
+                                inherited_ignored = ig.trim().to_string();
+                            }
+                            if let Some(ai_val) = parsed.get("ai") {
+                                let base_url = ai_val
+                                    .get("baseUrl")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let model = ai_val
+                                    .get("model")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                inherited_ai = normalize_ai_stored(Some(StoredAiConfig {
+                                    base_url,
+                                    model,
+                                    api_key_plain: None,
+                                }));
+                            }
+                        }
+                    }
+                } else if legacy_db.exists() {
+                    default_data_dir = legacy_root.join("vault-data");
+                }
+            }
+        }
+
+        let cfg = Self::load_from_disk(
+            &config_path,
+            &default_data_dir,
+            inherited_theme,
+            inherited_ignored,
+            inherited_ai,
+        );
+        let _ = Self::ensure_data_dirs(Path::new(&cfg.data_dir));
+
+        Self {
+            config_path,
+            default_data_dir,
+            use_keyring,
+            inner: Mutex::new(cfg),
+        }
+    }
+
+    fn load_from_disk(
+        config_path: &Path,
+        default_data_dir: &Path,
+        fallback_theme: String,
+        fallback_ignored: String,
+        fallback_ai: StoredAiConfig,
+    ) -> StoredConfig {
+        if let Ok(raw) = fs::read_to_string(config_path) {
+            if let Ok(parsed) = serde_json::from_str::<StoredConfig>(&raw) {
+                let data_dir = if parsed.data_dir.trim().is_empty() {
+                    default_data_dir.to_string_lossy().to_string()
+                } else {
+                    parsed.data_dir
+                };
+                let theme = if matches!(parsed.theme.as_str(), "light" | "dark" | "system") {
+                    parsed.theme
+                } else {
+                    fallback_theme
+                };
+                return StoredConfig {
+                    data_dir,
+                    theme,
+                    ignored_update_version: parsed.ignored_update_version.trim().to_string(),
+                    ai: normalize_ai_stored(Some(parsed.ai)),
+                };
+            }
+        }
+
+        let initial = StoredConfig {
+            data_dir: default_data_dir.to_string_lossy().to_string(),
+            theme: fallback_theme,
+            ignored_update_version: fallback_ignored,
+            ai: fallback_ai,
+        };
+        let _ = Self::save_to_disk(config_path, &initial);
+        initial
+    }
+
+    fn save_to_disk(config_path: &Path, cfg: &StoredConfig) -> Result<(), String> {
+        if let Some(parent) = config_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
+        }
+        let tmp = PathBuf::from(format!("{}.tmp", config_path.to_string_lossy()));
+        let content =
+            serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
+        fs::write(&tmp, content).map_err(|e| format!("写入配置临时文件失败: {e}"))?;
+        fs::rename(&tmp, config_path).map_err(|e| format!("保存配置文件失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn ensure_data_dirs(dir: &Path) -> Result<(), String> {
+        fs::create_dir_all(dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
+        fs::create_dir_all(dir.join("attachments"))
+            .map_err(|e| format!("创建附件目录失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_data_dir(&self) -> PathBuf {
+        let guard = self.inner.lock().unwrap();
+        let path = PathBuf::from(&guard.data_dir);
+        let _ = Self::ensure_data_dirs(&path);
+        path
+    }
+
+    pub fn get_ignored_update_version(&self) -> String {
+        let guard = self.inner.lock().unwrap();
+        guard.ignored_update_version.trim().to_string()
+    }
+
+    pub fn set_ignored_update_version(&self, version: &str) -> String {
+        let clean = version.trim().trim_start_matches(['v', 'V']).to_string();
+        let mut guard = self.inner.lock().unwrap();
+        guard.ignored_update_version = clean.clone();
+        let _ = Self::save_to_disk(&self.config_path, &guard);
+        clean
+    }
+
+    fn read_api_key(&self, cfg: &StoredConfig) -> String {
+        if self.use_keyring {
+            if let Ok(entry) = Entry::new(KEYRING_SERVICE, KEYRING_USER) {
+                if let Ok(secret) = entry.get_password() {
+                    if !secret.trim().is_empty() {
+                        return secret.trim().to_string();
+                    }
+                }
+            }
+        }
+        cfg.ai
+            .api_key_plain
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    }
+
+    fn write_api_key(&self, ai_cfg: &mut StoredAiConfig, new_key: &str) {
+        let clean = new_key.trim();
+        if clean.is_empty() {
+            if self.use_keyring {
+                if let Ok(entry) = Entry::new(KEYRING_SERVICE, KEYRING_USER) {
+                    let _ = entry.delete_credential();
+                }
+            }
+            ai_cfg.api_key_plain = None;
+            return;
+        }
+
+        let mut stored_in_keyring = false;
+        if self.use_keyring {
+            if let Ok(entry) = Entry::new(KEYRING_SERVICE, KEYRING_USER) {
+                if entry.set_password(clean).is_ok() {
+                    stored_in_keyring = true;
+                }
+            }
+        }
+        if stored_in_keyring {
+            ai_cfg.api_key_plain = None;
+        } else {
+            ai_cfg.api_key_plain = Some(clean.to_string());
+        }
+    }
+
+    pub fn get_ai_runtime_config(&self) -> AiRuntimeConfig {
+        let guard = self.inner.lock().unwrap();
+        let api_key = self.read_api_key(&guard);
+        AiRuntimeConfig {
+            base_url: guard.ai.base_url.clone(),
+            model: guard.ai.model.clone(),
+            api_key,
+        }
+    }
+
+    fn build_settings_from_guard(&self, guard: &StoredConfig) -> AppSettings {
+        let api_key = self.read_api_key(guard);
+        AppSettings {
+            data_dir: guard.data_dir.clone(),
+            default_data_dir: self.default_data_dir.to_string_lossy().to_string(),
+            theme: guard.theme.clone(),
+            ai: AiPublicConfig {
+                base_url: guard.ai.base_url.clone(),
+                model: guard.ai.model.clone(),
+                has_api_key: !api_key.is_empty(),
+                api_key_masked: mask_api_key(&api_key),
+            },
+        }
+    }
+
+    pub fn get_settings(&self) -> AppSettings {
+        let guard = self.inner.lock().unwrap();
+        self.build_settings_from_guard(&guard)
+    }
+
+    pub fn set_theme(&self, theme: &str) -> AppSettings {
+        let valid = match theme {
+            "dark" => "dark",
+            "system" => "system",
+            _ => "light",
+        };
+        let mut guard = self.inner.lock().unwrap();
+        guard.theme = valid.to_string();
+        let _ = Self::save_to_disk(&self.config_path, &guard);
+        self.build_settings_from_guard(&guard)
+    }
+
+    pub fn save_ai_config(&self, input: AiConfigUpdateInput) -> Result<AppSettings, String> {
+        let base_url = input.base_url.trim().to_string();
+        let model = input.model.trim().to_string();
+        if base_url.is_empty() || !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+            return Err("API Base URL 必须以 http:// 或 https:// 开头".to_string());
+        }
+        if model.is_empty() {
+            return Err("模型名称不能为空".to_string());
+        }
+
+        let mut guard = self.inner.lock().unwrap();
+        guard.ai.base_url = base_url;
+        guard.ai.model = model;
+        if let Some(key) = input.api_key {
+            self.write_api_key(&mut guard.ai, &key);
+        }
+        Self::save_to_disk(&self.config_path, &guard)?;
+        Ok(self.build_settings_from_guard(&guard))
+    }
+
+    pub fn change_data_dir(
+        &self,
+        new_dir_raw: &str,
+        migrate_existing: bool,
+    ) -> Result<AppSettings, String> {
+        let trimmed = new_dir_raw.trim();
+        if trimmed.is_empty() {
+            return Err("目标目录不能为空".to_string());
+        }
+        let new_dir = fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
+        let mut guard = self.inner.lock().unwrap();
+        let old_dir = PathBuf::from(&guard.data_dir);
+
+        if new_dir.to_string_lossy().to_lowercase() == old_dir.to_string_lossy().to_lowercase() {
+            return Err("目标目录与当前数据目录相同".to_string());
+        }
+        if new_dir.starts_with(&old_dir) && new_dir != old_dir {
+            return Err("不能将新目录设置在当前数据目录内部".to_string());
+        }
+
+        Self::ensure_data_dirs(&new_dir)?;
+
+        if migrate_existing {
+            let old_db = old_dir.join("archive.db");
+            let new_db = new_dir.join("archive.db");
+            if old_db.exists() {
+                fs::copy(&old_db, &new_db).map_err(|e| format!("迁移数据库失败: {e}"))?;
+            }
+            copy_dir_files(&old_dir.join("attachments"), &new_dir.join("attachments"))?;
+        }
+
+        guard.data_dir = new_dir.to_string_lossy().to_string();
+        Self::save_to_disk(&self.config_path, &guard)?;
+        Ok(self.build_settings_from_guard(&guard))
+    }
+}

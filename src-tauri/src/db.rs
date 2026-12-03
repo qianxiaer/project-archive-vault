@@ -1,0 +1,1027 @@
+use crate::models::{
+    DashboardData, DashboardIncompleteProject, DashboardPendingTask, DashboardRecentProject,
+    DashboardTrendPoint, ExtraLink, ProjectCreateInput, ProjectFilter, ProjectRecord, ProjectStats,
+    ProjectUpdateInput, TagCount,
+};
+use chrono::{DateTime, Duration, Local, Utc};
+use regex::Regex;
+use rusqlite::{params, types::Value, Connection};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use uuid::Uuid;
+
+fn re_br_hr() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)<(?:br|hr)\s*/?>").unwrap())
+}
+fn re_block_end() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)</(?:p|div|li|tr|h[1-6]|blockquote|pre)>").unwrap())
+}
+fn re_cell_end() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)</(?:td|th)>").unwrap())
+}
+fn re_tags() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"<[^>]+>").unwrap())
+}
+fn re_newlines() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\n{3,}").unwrap())
+}
+fn re_spaces() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[ \t]{2,}").unwrap())
+}
+fn re_li_item() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<li\b([^>]*)>(.*?)</li>").unwrap())
+}
+fn re_task_type() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)data-type\s*=\s*["']taskItem["']"#).unwrap())
+}
+fn re_task_checked() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)data-checked\s*=\s*["']true["']"#).unwrap())
+}
+fn re_img_tag() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)<img\b").unwrap())
+}
+fn re_whitespace() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\s+").unwrap())
+}
+
+pub fn html_to_plain_text(html: &str) -> String {
+    if html.is_empty() {
+        return String::new();
+    }
+    let s = re_br_hr().replace_all(html, "\n");
+    let s = re_block_end().replace_all(&s, "\n");
+    let s = re_cell_end().replace_all(&s, " ");
+    let s = re_tags().replace_all(&s, "");
+    let s = s
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'");
+    let s = re_newlines().replace_all(&s, "\n\n");
+    let s = re_spaces().replace_all(&s, " ");
+    s.trim().to_string()
+}
+
+pub fn extract_tasks_from_html(html: &str) -> Vec<(String, bool)> {
+    if html.is_empty() {
+        return Vec::new();
+    }
+    let mut tasks = Vec::new();
+    for caps in re_li_item().captures_iter(html) {
+        let attrs = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        if !re_task_type().is_match(attrs) {
+            continue;
+        }
+        let checked = re_task_checked().is_match(attrs);
+        let body = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        let plain = html_to_plain_text(body);
+        let text = re_whitespace().replace_all(&plain, " ").trim().to_string();
+        if !text.is_empty() {
+            tasks.push((text, checked));
+        }
+    }
+    tasks
+}
+
+fn to_local_date_key(iso: &str) -> String {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(iso) {
+        return dt.with_timezone(&Local).format("%Y-%m-%d").to_string();
+    }
+    String::new()
+}
+
+fn normalize_extra_links(links: Option<Vec<ExtraLink>>) -> Vec<ExtraLink> {
+    let Some(items) = links else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter(|l| !l.label.trim().is_empty() || !l.url.trim().is_empty())
+        .map(|l| ExtraLink {
+            id: if l.id.trim().is_empty() {
+                Uuid::new_v4().to_string()
+            } else {
+                l.id
+            },
+            label: l.label.trim().to_string(),
+            url: l.url.trim().to_string(),
+            kind: if l.kind == "path" {
+                "path".to_string()
+            } else {
+                "url".to_string()
+            },
+        })
+        .collect()
+}
+
+fn normalize_tags(tags: Option<Vec<String>>) -> Vec<String> {
+    let Some(items) = tags else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for t in items {
+        let clean = t.trim().to_string();
+        if !clean.is_empty() && seen.insert(clean.clone()) {
+            out.push(clean);
+        }
+    }
+    out
+}
+
+fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectRecord> {
+    let extra_raw: String = row.get("extra_links")?;
+    let tags_raw: String = row.get("tags")?;
+    let extra_links: Vec<ExtraLink> = serde_json::from_str(&extra_raw).unwrap_or_default();
+    let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+    let type_raw: String = row.get("type")?;
+    let is_pinned: i64 = row.get("is_pinned")?;
+    let is_deleted: i64 = row.get("is_deleted")?;
+
+    Ok(ProjectRecord {
+        id: row.get("id")?,
+        name: row.get("name")?,
+        project_type: if type_raw == "personal" {
+            "personal".to_string()
+        } else {
+            "work".to_string()
+        },
+        status: row.get("status")?,
+        description: row.get("description")?,
+        location: row.get("location")?,
+        extra_links,
+        tags,
+        notes_html: row.get("notes_html")?,
+        notes_text: row.get("notes_text")?,
+        is_pinned: is_pinned == 1,
+        is_deleted: is_deleted == 1,
+        deleted_at: row.get("deleted_at")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+fn init_schema_and_seed(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS projects (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          type TEXT NOT NULL DEFAULT 'work',
+          status TEXT NOT NULL DEFAULT 'active',
+          description TEXT NOT NULL DEFAULT '',
+          location TEXT NOT NULL DEFAULT '',
+          extra_links TEXT NOT NULL DEFAULT '[]',
+          tags TEXT NOT NULL DEFAULT '[]',
+          notes_html TEXT NOT NULL DEFAULT '',
+          notes_text TEXT NOT NULL DEFAULT '',
+          is_pinned INTEGER NOT NULL DEFAULT 0,
+          is_deleted INTEGER NOT NULL DEFAULT 0,
+          deleted_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_projects_deleted_updated ON projects(is_deleted, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_projects_type ON projects(type);
+        CREATE INDEX IF NOT EXISTS idx_projects_status ON projects(status);
+
+        CREATE TABLE IF NOT EXISTS meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+        "#,
+    )
+    .map_err(|e| format!("初始化数据库结构失败: {e}"))?;
+
+    let seeded: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'seeded'", [], |r| r.get(0))
+        .ok();
+    if seeded.is_some() {
+        return Ok(());
+    }
+
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))
+        .unwrap_or(0);
+
+    if count == 0 {
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+        let sample1_notes = r#"<h2>项目背景与核心说明</h2>
+<p>这是一个<strong>工作项目示例档案</strong>。你可以将日常开发或维护项目的关键信息集中保存在这里，避免“半年后找不到代码在哪、测试环境地址忘了、部署步骤散落各处”。</p>
+<h3>当前待办清单</h3>
+<ul data-type="taskList">
+  <li data-type="taskItem" data-checked="true"><label><input type="checkbox" checked="checked"><span></span></label><div><p>替换上方「主位置」为你的真实本地代码目录</p></div></li>
+  <li data-type="taskItem" data-checked="false"><label><input type="checkbox"><span></span></label><div><p>补充常用命令、部署注意项或直接 <code>Ctrl+V</code> 粘贴架构截图</p></div></li>
+</ul>
+<h3>常用启动与发布备注</h3>
+<pre><code># 后端打包
+mvn clean package -DskipTests
+# 前端构建
+npm run build:prod</code></pre>
+<table><tbody>
+  <tr><th><p>环境</p></th><th><p>说明</p></th><th><p>备注</p></th></tr>
+  <tr><td><p>本地联调</p></td><td><p>端口 8080 / 5173</p></td><td><p>依赖内网 VPN</p></td></tr>
+  <tr><td><p>预发环境</p></td><td><p>Docker Compose 部署</p></td><td><p>发版前需同步 SQL 脚本</p></td></tr>
+</tbody></table>"#;
+
+        let sample2_notes = r#"<h2>功能规划与迭代日志</h2>
+<p>你可以在这里写技术选型理由、踩坑记录、打包命令或待优化想法。支持 <mark>高亮重点</mark>、代码块、表格和截图粘贴。</p>
+<blockquote><p>提示：左侧支持按「工作 / 自研」「状态」「标签」组合过滤，顶部按 <code>Ctrl+K</code> 可随时全局搜索富文本正文内容。</p></blockquote>"#;
+
+        let s1_links = serde_json::to_string(&vec![
+            ExtraLink {
+                id: Uuid::new_v4().to_string(),
+                label: "测试环境后台".to_string(),
+                url: "https://test-admin.example.com".to_string(),
+                kind: "url".to_string(),
+            },
+            ExtraLink {
+                id: Uuid::new_v4().to_string(),
+                label: "Git 仓库地址".to_string(),
+                url: "https://git.example.com/team/smart-park".to_string(),
+                kind: "url".to_string(),
+            },
+        ])
+        .unwrap();
+        let s1_tags = serde_json::to_string(&vec!["工作台账", "Vue3", "Java"]).unwrap();
+        let s2_tags = serde_json::to_string(&vec!["自研项目", "Tauri", "工具"]).unwrap();
+
+        conn.execute(
+            "INSERT INTO projects (id, name, type, status, description, location, extra_links, tags, notes_html, notes_text, is_pinned, is_deleted, deleted_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, 0, NULL, ?11, ?11)",
+            params![
+                Uuid::new_v4().to_string(),
+                "示例：智慧园区管理平台（工作）",
+                "work",
+                "active",
+                "记录工作在管项目的代码目录、环境地址、负责人与架构说明，方便随时回溯。",
+                "D:\\Projects\\smart-park-platform",
+                s1_links,
+                s1_tags,
+                sample1_notes,
+                html_to_plain_text(sample1_notes),
+                now
+            ],
+        )
+        .map_err(|e| format!("写入示例数据1失败: {e}"))?;
+
+        conn.execute(
+            "INSERT INTO projects (id, name, type, status, description, location, extra_links, tags, notes_html, notes_text, is_pinned, is_deleted, deleted_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', ?7, ?8, ?9, 0, 0, NULL, ?10, ?10)",
+            params![
+                Uuid::new_v4().to_string(),
+                "示例：个人桌面效率工具集（自研）",
+                "personal",
+                "maintaining",
+                "个人自研工具、技术验证原型与迭代灵感记录，支持打标签和全文检索。",
+                "https://github.com/example/personal-toolkit",
+                s2_tags,
+                sample2_notes,
+                html_to_plain_text(sample2_notes),
+                now
+            ],
+        )
+        .map_err(|e| format!("写入示例数据2失败: {e}"))?;
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('seeded', '1')",
+        [],
+    )
+    .map_err(|e| format!("写入初始化标记失败: {e}"))?;
+
+    Ok(())
+}
+
+struct DbState {
+    data_dir: PathBuf,
+    conn: Connection,
+}
+
+pub struct VaultDatabase {
+    state: Mutex<DbState>,
+}
+
+impl VaultDatabase {
+    pub fn open(data_dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(data_dir).map_err(|e| format!("创建数据库目录失败: {e}"))?;
+        let db_path = data_dir.join("archive.db");
+        let conn = Connection::open(&db_path).map_err(|e| format!("打开数据库失败: {e}"))?;
+        init_schema_and_seed(&conn)?;
+        Ok(Self {
+            state: Mutex::new(DbState {
+                data_dir: data_dir.to_path_buf(),
+                conn,
+            }),
+        })
+    }
+
+    pub fn reload(&self, new_data_dir: &Path) -> Result<(), String> {
+        fs::create_dir_all(new_data_dir).map_err(|e| format!("创建新数据目录失败: {e}"))?;
+        let db_path = new_data_dir.join("archive.db");
+        let conn = Connection::open(&db_path).map_err(|e| format!("打开新数据库失败: {e}"))?;
+        init_schema_and_seed(&conn)?;
+        let mut guard = self.state.lock().unwrap();
+        guard.data_dir = new_data_dir.to_path_buf();
+        guard.conn = conn;
+        Ok(())
+    }
+
+    /// Windows 下文件被 SQLite 连接锁定时，先释放旧句柄再原子替换数据库文件并重新打开
+    pub fn replace_database_file(&self, new_db_tmp: &Path, target_dir: &Path) -> Result<(), String> {
+        fs::create_dir_all(target_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
+        let mut guard = self.state.lock().unwrap();
+        // 先切换为临时内存库以关闭对磁盘 archive.db 的文件句柄锁定
+        guard.conn = Connection::open_in_memory()
+            .map_err(|e| format!("临时释放数据库句柄失败: {e}"))?;
+
+        let current_db_path = target_dir.join("archive.db");
+        if current_db_path.exists() {
+            let stamp = Utc::now().format("%Y%m%d%H%M%S").to_string();
+            let bak_path = target_dir.join(format!("archive.db.bak_{stamp}"));
+            let _ = fs::copy(&current_db_path, bak_path);
+        }
+
+        fs::rename(new_db_tmp, &current_db_path)
+            .map_err(|e| format!("替换数据库文件失败: {e}"))?;
+
+        let conn =
+            Connection::open(&current_db_path).map_err(|e| format!("重新打开数据库失败: {e}"))?;
+        init_schema_and_seed(&conn)?;
+        guard.data_dir = target_dir.to_path_buf();
+        guard.conn = conn;
+        Ok(())
+    }
+
+    pub fn get_data_dir(&self) -> PathBuf {
+        self.state.lock().unwrap().data_dir.clone()
+    }
+
+    pub fn list_projects(&self, filter: ProjectFilter) -> Result<Vec<ProjectRecord>, String> {
+        let guard = self.state.lock().unwrap();
+        let mut clauses: Vec<String> = Vec::new();
+        let mut bind_vals: Vec<Value> = Vec::new();
+
+        if filter.scope == "trash" {
+            clauses.push("is_deleted = 1".to_string());
+        } else {
+            clauses.push("is_deleted = 0".to_string());
+            if filter.scope == "pinned" {
+                clauses.push("is_pinned = 1".to_string());
+            } else if filter.scope == "work" || filter.scope == "personal" {
+                clauses.push("type = ?".to_string());
+                bind_vals.push(Value::Text(filter.scope.clone()));
+            }
+        }
+
+        if let Some(ref st) = filter.status {
+            if st != "all" && !st.trim().is_empty() {
+                clauses.push("status = ?".to_string());
+                bind_vals.push(Value::Text(st.clone()));
+            }
+        }
+
+        let order_by = if filter.scope == "trash" {
+            "deleted_at DESC, updated_at DESC"
+        } else if filter.sort_by.as_deref() == Some("createdAt") {
+            "is_pinned DESC, created_at DESC"
+        } else if filter.sort_by.as_deref() == Some("name") {
+            "is_pinned DESC, name COLLATE NOCASE ASC"
+        } else {
+            "is_pinned DESC, updated_at DESC"
+        };
+
+        let sql = format!(
+            "SELECT * FROM projects WHERE {} ORDER BY {}",
+            clauses.join(" AND "),
+            order_by
+        );
+        let mut stmt = guard
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("查询列表 SQL 异常: {e}"))?;
+
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind_vals), map_row)
+            .map_err(|e| format!("读取列表失败: {e}"))?;
+
+        let tag_filter = filter.tag.as_deref().unwrap_or("").trim().to_string();
+        let keywords: Vec<String> = filter
+            .keyword
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_lowercase()
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect();
+
+        let mut out = Vec::new();
+        for item_res in rows {
+            let mut item = item_res.map_err(|e| format!("解析行失败: {e}"))?;
+            if !tag_filter.is_empty() && !item.tags.iter().any(|t| t == &tag_filter) {
+                continue;
+            }
+            if !keywords.is_empty() {
+                let extra_str: String = item
+                    .extra_links
+                    .iter()
+                    .map(|l| format!("{} {}", l.label, l.url))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let haystack = format!(
+                    "{}\n{}\n{}\n{}\n{}\n{}",
+                    item.name,
+                    item.description,
+                    item.location,
+                    item.tags.join(" "),
+                    extra_str,
+                    item.notes_text
+                )
+                .to_lowercase();
+
+                if !keywords.iter().all(|kw| haystack.contains(kw.as_str())) {
+                    continue;
+                }
+            }
+
+            // 列表项剥离正文，详情由 get_project 按需读取
+            item.notes_html.clear();
+            item.notes_text.clear();
+            out.push(item);
+        }
+
+        Ok(out)
+    }
+
+    pub fn get_project(&self, id: &str) -> Result<Option<ProjectRecord>, String> {
+        let guard = self.state.lock().unwrap();
+        let mut stmt = guard
+            .conn
+            .prepare("SELECT * FROM projects WHERE id = ?1")
+            .map_err(|e| format!("查询项目失败: {e}"))?;
+        let mut rows = stmt
+            .query_map([id], map_row)
+            .map_err(|e| format!("读取项目失败: {e}"))?;
+        if let Some(row) = rows.next() {
+            return row.map(Some).map_err(|e| format!("解析项目失败: {e}"));
+        }
+        Ok(None)
+    }
+
+    pub fn create_project(&self, input: ProjectCreateInput) -> Result<ProjectRecord, String> {
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let name = input
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("新建项目档案")
+            .to_string();
+        let ptype = if input.project_type.as_deref() == Some("personal") {
+            "personal"
+        } else {
+            "work"
+        };
+        let status = input.status.unwrap_or_else(|| "active".to_string());
+        let description = input.description.unwrap_or_default();
+        let location = input.location.unwrap_or_default();
+        let extra_links = normalize_extra_links(input.extra_links);
+        let tags = normalize_tags(input.tags);
+        let notes_html = input.notes_html.unwrap_or_default();
+        let notes_text = html_to_plain_text(&notes_html);
+        let is_pinned = if input.is_pinned.unwrap_or(false) { 1 } else { 0 };
+
+        {
+            let guard = self.state.lock().unwrap();
+            guard
+                .conn
+                .execute(
+                    "INSERT INTO projects (id, name, type, status, description, location, extra_links, tags, notes_html, notes_text, is_pinned, is_deleted, deleted_at, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, NULL, ?12, ?12)",
+                    params![
+                        id,
+                        name,
+                        ptype,
+                        status,
+                        description,
+                        location,
+                        serde_json::to_string(&extra_links).unwrap(),
+                        serde_json::to_string(&tags).unwrap(),
+                        notes_html,
+                        notes_text,
+                        is_pinned,
+                        now
+                    ],
+                )
+                .map_err(|e| format!("创建项目失败: {e}"))?;
+        }
+
+        self.get_project(&id)?
+            .ok_or_else(|| "创建后未找到项目".to_string())
+    }
+
+    pub fn update_project(
+        &self,
+        id: &str,
+        input: ProjectUpdateInput,
+    ) -> Result<ProjectRecord, String> {
+        let existing = self
+            .get_project(id)?
+            .ok_or_else(|| format!("项目不存在: {id}"))?;
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+        let name = input.name.unwrap_or(existing.name);
+        let ptype = input.project_type.unwrap_or(existing.project_type);
+        let status = input.status.unwrap_or(existing.status);
+        let description = input.description.unwrap_or(existing.description);
+        let location = input.location.unwrap_or(existing.location);
+        let extra_links = if input.extra_links.is_some() {
+            normalize_extra_links(input.extra_links)
+        } else {
+            existing.extra_links
+        };
+        let tags = if input.tags.is_some() {
+            normalize_tags(input.tags)
+        } else {
+            existing.tags
+        };
+        let notes_html = input.notes_html.unwrap_or(existing.notes_html);
+        let notes_text = html_to_plain_text(&notes_html);
+        let is_pinned = if input.is_pinned.unwrap_or(existing.is_pinned) {
+            1
+        } else {
+            0
+        };
+
+        {
+            let guard = self.state.lock().unwrap();
+            guard
+                .conn
+                .execute(
+                    "UPDATE projects SET name = ?1, type = ?2, status = ?3, description = ?4, location = ?5, extra_links = ?6, tags = ?7, notes_html = ?8, notes_text = ?9, is_pinned = ?10, updated_at = ?11 WHERE id = ?12",
+                    params![
+                        name,
+                        ptype,
+                        status,
+                        description,
+                        location,
+                        serde_json::to_string(&extra_links).unwrap(),
+                        serde_json::to_string(&tags).unwrap(),
+                        notes_html,
+                        notes_text,
+                        is_pinned,
+                        now,
+                        id
+                    ],
+                )
+                .map_err(|e| format!("更新项目失败: {e}"))?;
+        }
+
+        self.get_project(id)?
+            .ok_or_else(|| "更新后未找到项目".to_string())
+    }
+
+    pub fn toggle_pin(&self, id: &str) -> Result<ProjectRecord, String> {
+        let existing = self
+            .get_project(id)?
+            .ok_or_else(|| format!("项目不存在: {id}"))?;
+        {
+            let guard = self.state.lock().unwrap();
+            guard
+                .conn
+                .execute(
+                    "UPDATE projects SET is_pinned = ?1 WHERE id = ?2",
+                    params![if existing.is_pinned { 0 } else { 1 }, id],
+                )
+                .map_err(|e| format!("置顶切换失败: {e}"))?;
+        }
+        self.get_project(id)?
+            .ok_or_else(|| "置顶后未找到项目".to_string())
+    }
+
+    pub fn soft_delete(&self, id: &str) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let guard = self.state.lock().unwrap();
+        guard
+            .conn
+            .execute(
+                "UPDATE projects SET is_deleted = 1, is_pinned = 0, deleted_at = ?1 WHERE id = ?2",
+                params![now, id],
+            )
+            .map_err(|e| format!("移入回收站失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn restore_project(&self, id: &str) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let guard = self.state.lock().unwrap();
+        guard
+            .conn
+            .execute(
+                "UPDATE projects SET is_deleted = 0, deleted_at = NULL, updated_at = ?1 WHERE id = ?2",
+                params![now, id],
+            )
+            .map_err(|e| format!("恢复项目失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn hard_delete(&self, id: &str) -> Result<(), String> {
+        let guard = self.state.lock().unwrap();
+        guard
+            .conn
+            .execute("DELETE FROM projects WHERE id = ?1", params![id])
+            .map_err(|e| format!("彻底删除失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn empty_trash(&self) -> Result<usize, String> {
+        let guard = self.state.lock().unwrap();
+        let count: i64 = guard
+            .conn
+            .query_row("SELECT COUNT(*) FROM projects WHERE is_deleted = 1", [], |r| r.get(0))
+            .unwrap_or(0);
+        guard
+            .conn
+            .execute("DELETE FROM projects WHERE is_deleted = 1", [])
+            .map_err(|e| format!("清空回收站失败: {e}"))?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn get_stats(&self) -> Result<ProjectStats, String> {
+        let guard = self.state.lock().unwrap();
+        let mut stmt = guard
+            .conn
+            .prepare("SELECT type, status, tags, is_pinned, is_deleted FROM projects")
+            .map_err(|e| format!("查询统计失败: {e}"))?;
+
+        let mut all = 0usize;
+        let mut pinned = 0usize;
+        let mut work = 0usize;
+        let mut personal = 0usize;
+        let mut trash = 0usize;
+        let mut by_status: HashMap<String, usize> = HashMap::from([
+            ("active".to_string(), 0),
+            ("maintaining".to_string(), 0),
+            ("paused".to_string(), 0),
+            ("archived".to_string(), 0),
+        ]);
+        let mut tag_map: HashMap<String, usize> = HashMap::new();
+
+        let rows = stmt
+            .query_map([], |r| {
+                let t: String = r.get(0)?;
+                let st: String = r.get(1)?;
+                let tags_raw: String = r.get(2)?;
+                let is_pin: i64 = r.get(3)?;
+                let is_del: i64 = r.get(4)?;
+                Ok((t, st, tags_raw, is_pin, is_del))
+            })
+            .map_err(|e| format!("遍历统计行失败: {e}"))?;
+
+        for row in rows.flatten() {
+            let (ptype, status, tags_raw, is_pin, is_del) = row;
+            if is_del == 1 {
+                trash += 1;
+                continue;
+            }
+            all += 1;
+            if is_pin == 1 {
+                pinned += 1;
+            }
+            if ptype == "personal" {
+                personal += 1;
+            } else {
+                work += 1;
+            }
+            if let Some(cnt) = by_status.get_mut(&status) {
+                *cnt += 1;
+            }
+            let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+            for t in tags {
+                *tag_map.entry(t).or_insert(0) += 1;
+            }
+        }
+
+        let mut tags: Vec<TagCount> = tag_map
+            .into_iter()
+            .map(|(name, count)| TagCount { name, count })
+            .collect();
+        tags.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+
+        Ok(ProjectStats {
+            all,
+            pinned,
+            work,
+            personal,
+            trash,
+            by_status,
+            tags,
+        })
+    }
+
+    pub fn get_dashboard_data(&self) -> Result<DashboardData, String> {
+        let guard = self.state.lock().unwrap();
+        let mut stmt = guard
+            .conn
+            .prepare("SELECT * FROM projects ORDER BY updated_at DESC")
+            .map_err(|e| format!("查询大屏数据失败: {e}"))?;
+        let rows = stmt
+            .query_map([], map_row)
+            .map_err(|e| format!("读取大屏数据失败: {e}"))?;
+
+        let mut active_projects = Vec::new();
+        let mut trash_count = 0usize;
+        for r in rows.flatten() {
+            if r.is_deleted {
+                trash_count += 1;
+            } else {
+                active_projects.push(r);
+            }
+        }
+
+        let mut by_status: HashMap<String, usize> = HashMap::from([
+            ("active".to_string(), 0),
+            ("maintaining".to_string(), 0),
+            ("paused".to_string(), 0),
+            ("archived".to_string(), 0),
+        ]);
+        let mut tag_map: HashMap<String, usize> = HashMap::new();
+
+        let today = Local::now().date_naive();
+        let mut trend_14_days = Vec::with_capacity(14);
+        let mut trend_index: HashMap<String, usize> = HashMap::new();
+        for offset in (0..14).rev() {
+            let d = today - Duration::days(offset);
+            let date_str = d.format("%Y-%m-%d").to_string();
+            let label = d.format("%m/%d").to_string();
+            trend_index.insert(date_str.clone(), trend_14_days.len());
+            trend_14_days.push(DashboardTrendPoint {
+                date: date_str,
+                label,
+                active_count: 0,
+                created_count: 0,
+            });
+        }
+
+        let seven_days_ago = Utc::now() - Duration::days(7);
+
+        let mut work_count = 0usize;
+        let mut personal_count = 0usize;
+        let mut pinned_count = 0usize;
+        let mut updated_last_7_days = 0usize;
+        let mut total_words = 0usize;
+        let mut total_images = 0usize;
+        let mut total_links = 0usize;
+        let mut complete_count = 0usize;
+        let mut todo_done = 0usize;
+        let mut todo_pending = 0usize;
+
+        let mut pending_tasks = Vec::new();
+        let mut incomplete_projects = Vec::new();
+        let mut recent_projects = Vec::new();
+
+        for p in &active_projects {
+            if p.project_type == "personal" {
+                personal_count += 1;
+            } else {
+                work_count += 1;
+            }
+            if p.is_pinned {
+                pinned_count += 1;
+            }
+            if let Some(c) = by_status.get_mut(&p.status) {
+                *c += 1;
+            }
+
+            if let Ok(dt) = DateTime::parse_from_rfc3339(&p.updated_at) {
+                if dt.with_timezone(&Utc) >= seven_days_ago {
+                    updated_last_7_days += 1;
+                }
+            }
+
+            let word_count = re_whitespace()
+                .replace_all(&p.notes_text, "")
+                .chars()
+                .count();
+            total_words += word_count;
+            total_images += re_img_tag().find_iter(&p.notes_html).count();
+
+            if !p.location.trim().is_empty() {
+                total_links += 1;
+            }
+            total_links += p
+                .extra_links
+                .iter()
+                .filter(|l| !l.url.trim().is_empty())
+                .count();
+
+            let mut missing = Vec::new();
+            if p.description.trim().is_empty() {
+                missing.push("描述".to_string());
+            }
+            if p.location.trim().is_empty() {
+                missing.push("主位置".to_string());
+            }
+            if missing.is_empty() {
+                complete_count += 1;
+            } else if incomplete_projects.len() < 8 {
+                incomplete_projects.push(DashboardIncompleteProject {
+                    id: p.id.clone(),
+                    name: if p.name.is_empty() {
+                        "未命名项目".to_string()
+                    } else {
+                        p.name.clone()
+                    },
+                    project_type: p.project_type.clone(),
+                    missing,
+                });
+            }
+
+            for tag in &p.tags {
+                *tag_map.entry(tag.clone()).or_insert(0) += 1;
+            }
+
+            for (text, checked) in extract_tasks_from_html(&p.notes_html) {
+                if checked {
+                    todo_done += 1;
+                } else {
+                    todo_pending += 1;
+                    if pending_tasks.len() < 15 {
+                        pending_tasks.push(DashboardPendingTask {
+                            project_id: p.id.clone(),
+                            project_name: if p.name.is_empty() {
+                                "未命名项目".to_string()
+                            } else {
+                                p.name.clone()
+                            },
+                            project_type: p.project_type.clone(),
+                            text,
+                        });
+                    }
+                }
+            }
+
+            let created_key = to_local_date_key(&p.created_at);
+            if let Some(&idx) = trend_index.get(&created_key) {
+                trend_14_days[idx].created_count += 1;
+            }
+            let updated_key = to_local_date_key(&p.updated_at);
+            if let Some(&idx) = trend_index.get(&updated_key) {
+                trend_14_days[idx].active_count += 1;
+            }
+
+            if recent_projects.len() < 6 {
+                recent_projects.push(DashboardRecentProject {
+                    id: p.id.clone(),
+                    name: if p.name.is_empty() {
+                        "未命名项目".to_string()
+                    } else {
+                        p.name.clone()
+                    },
+                    project_type: p.project_type.clone(),
+                    status: p.status.clone(),
+                    location: p.location.clone(),
+                    word_count,
+                    is_pinned: p.is_pinned,
+                    updated_at: p.updated_at.clone(),
+                });
+            }
+        }
+
+        let total = active_projects.len();
+        let avg_words = if total > 0 {
+            ((total_words as f64) / (total as f64)).round() as usize
+        } else {
+            0
+        };
+        let completeness_rate = if total > 0 {
+            (((complete_count as f64) / (total as f64)) * 100.0).round() as usize
+        } else {
+            0
+        };
+
+        let mut tags: Vec<TagCount> = tag_map
+            .into_iter()
+            .map(|(name, count)| TagCount { name, count })
+            .collect();
+        tags.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+
+        Ok(DashboardData {
+            total,
+            work_count,
+            personal_count,
+            pinned_count,
+            trash_count,
+            updated_last_7_days,
+            total_words,
+            avg_words,
+            total_images,
+            total_links,
+            complete_count,
+            completeness_rate,
+            todo_done,
+            todo_pending,
+            by_status,
+            tags,
+            trend_14_days,
+            recent_projects,
+            pending_tasks,
+            incomplete_projects,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vault_db_test_{}_{}", name, Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_db_crud_search_slim_and_dashboard() {
+        let dir = temp_dir("crud");
+        let db = VaultDatabase::open(&dir).unwrap();
+
+        let dash = db.get_dashboard_data().unwrap();
+        assert_eq!(dash.total, 2);
+        assert_eq!(dash.work_count, 1);
+        assert_eq!(dash.personal_count, 1);
+        assert_eq!(dash.trend_14_days.len(), 14);
+        assert_eq!(dash.todo_done, 1);
+        assert_eq!(dash.todo_pending, 1);
+
+        let created = db
+            .create_project(ProjectCreateInput {
+                name: Some("档案测试工作项目".to_string()),
+                project_type: Some("work".to_string()),
+                notes_html: Some(
+                    "<h2>部署手册</h2><p>通过 <strong>Docker</strong> 启动，端口 9000。</p>"
+                        .to_string(),
+                ),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let list = db
+            .list_projects(ProjectFilter {
+                scope: "all".to_string(),
+                status: None,
+                tag: None,
+                keyword: Some("Docker".to_string()),
+                sort_by: None,
+            })
+            .unwrap();
+        assert!(list.iter().any(|p| p.id == created.id));
+        let found = list.iter().find(|p| p.id == created.id).unwrap();
+        assert_eq!(found.notes_html, "");
+        assert_eq!(found.notes_text, "");
+
+        let full = db.get_project(&created.id).unwrap().unwrap();
+        assert!(full.notes_html.contains("Docker"));
+
+        db.soft_delete(&created.id).unwrap();
+        assert_eq!(db.get_stats().unwrap().trash, 1);
+        db.restore_project(&created.id).unwrap();
+        assert_eq!(db.get_stats().unwrap().trash, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_extract_tasks() {
+        let sample = r#"
+          <ul><li>普通列表</li></ul>
+          <ul data-type="taskList">
+            <li data-type="taskItem" data-checked="true"><p>已完成任务</p></li>
+            <li data-checked="false" data-type="taskItem"><p>待处理任务A</p></li>
+          </ul>
+        "#;
+        let tasks = extract_tasks_from_html(sample);
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0], ("已完成任务".to_string(), true));
+        assert_eq!(tasks[1], ("待处理任务A".to_string(), false));
+    }
+}

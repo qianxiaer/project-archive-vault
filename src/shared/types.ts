@@ -290,4 +290,9 @@ export interface VaultApi {
   clearIgnoredUpdateVersion: () => Promise<UpdateState>
   openReleasePage: (targetUrl?: string) => Promise<ActionResult>
   onUpdateState: (listener: (state: UpdateState) => void) => () => void
+
+  minimizeWindow?: () => Promise<void>
+  toggleMaximizeWindow?: () => Promise<boolean>
+  isWindowMaximized?: () => Promise<boolean>
+  closeWindow?: () => Promise<void>
 }

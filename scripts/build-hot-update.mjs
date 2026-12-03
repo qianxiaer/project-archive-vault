@@ -9,7 +9,7 @@ import AdmZip from 'adm-zip'
  */
 export function buildHotUpdateBundle(options) {
   const {
-    rendererDir = path.resolve(process.cwd(), 'out/renderer'),
+    rendererDir = path.resolve(process.cwd(), 'dist'),
     outDir = path.resolve(process.cwd(), 'release'),
     version,
     minShellVersion

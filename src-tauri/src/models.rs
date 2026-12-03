@@ -1,0 +1,353 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtraLink {
+    pub id: String,
+    pub label: String,
+    pub url: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRecord {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub project_type: String,
+    pub status: String,
+    pub description: String,
+    pub location: String,
+    pub extra_links: Vec<ExtraLink>,
+    pub tags: Vec<String>,
+    pub notes_html: String,
+    pub notes_text: String,
+    pub is_pinned: bool,
+    pub is_deleted: bool,
+    pub deleted_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectCreateInput {
+    pub name: Option<String>,
+    #[serde(rename = "type")]
+    pub project_type: Option<String>,
+    pub status: Option<String>,
+    pub description: Option<String>,
+    pub location: Option<String>,
+    pub extra_links: Option<Vec<ExtraLink>>,
+    pub tags: Option<Vec<String>>,
+    pub notes_html: Option<String>,
+    pub is_pinned: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectUpdateInput {
+    pub name: Option<String>,
+    #[serde(rename = "type")]
+    pub project_type: Option<String>,
+    pub status: Option<String>,
+    pub description: Option<String>,
+    pub location: Option<String>,
+    pub extra_links: Option<Vec<ExtraLink>>,
+    pub tags: Option<Vec<String>>,
+    pub notes_html: Option<String>,
+    pub is_pinned: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectFilter {
+    pub scope: String,
+    pub status: Option<String>,
+    pub tag: Option<String>,
+    pub keyword: Option<String>,
+    pub sort_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagCount {
+    pub name: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectStats {
+    pub all: usize,
+    pub pinned: usize,
+    pub work: usize,
+    pub personal: usize,
+    pub trash: usize,
+    pub by_status: HashMap<String, usize>,
+    pub tags: Vec<TagCount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiPublicConfig {
+    pub base_url: String,
+    pub model: String,
+    pub has_api_key: bool,
+    pub api_key_masked: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiConfigUpdateInput {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiProjectContext {
+    pub name: Option<String>,
+    #[serde(rename = "type")]
+    pub project_type: Option<String>,
+    pub status: Option<String>,
+    pub description: Option<String>,
+    pub location: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiOptimizeInput {
+    pub request_id: String,
+    pub mode: String,
+    pub scope: String,
+    pub content_html: String,
+    pub custom_instruction: Option<String>,
+    pub project_context: Option<AiProjectContext>,
+    pub fast_mode: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiStreamProgress {
+    pub request_id: String,
+    pub stage: String,
+    pub thinking_chars: usize,
+    pub content_chars: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiUsage {
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiOptimizeResult {
+    pub html: String,
+    pub model: String,
+    pub protected_secret_count: Option<usize>,
+    pub usage: Option<AiUsage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiTestReply {
+    pub model: String,
+    pub reply: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub data_dir: String,
+    pub default_data_dir: String,
+    pub theme: String,
+    pub ai: AiPublicConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PathCheckResult {
+    pub kind: String,
+    pub exists: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_directory: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionResult<T> {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canceled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<T>,
+}
+
+impl<T> ActionResult<T> {
+    pub fn success(data: T) -> Self {
+        Self {
+            ok: true,
+            canceled: None,
+            message: None,
+            data: Some(data),
+        }
+    }
+
+    pub fn empty_ok() -> Self {
+        Self {
+            ok: true,
+            canceled: None,
+            message: None,
+            data: None,
+        }
+    }
+
+    pub fn err(msg: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            canceled: None,
+            message: Some(msg.into()),
+            data: None,
+        }
+    }
+
+    pub fn canceled_with(msg: Option<String>) -> Self {
+        Self {
+            ok: false,
+            canceled: Some(true),
+            message: msg,
+            data: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilePathPayload {
+    pub file_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportCountPayload {
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveImageInput {
+    pub data_base64: String,
+    pub mime_type: String,
+    pub original_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardTrendPoint {
+    pub date: String,
+    pub label: String,
+    pub active_count: usize,
+    pub created_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardPendingTask {
+    pub project_id: String,
+    pub project_name: String,
+    pub project_type: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardRecentProject {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub project_type: String,
+    pub status: String,
+    pub location: String,
+    pub word_count: usize,
+    pub is_pinned: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardIncompleteProject {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub project_type: String,
+    pub missing: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardData {
+    pub total: usize,
+    pub work_count: usize,
+    pub personal_count: usize,
+    pub pinned_count: usize,
+    pub trash_count: usize,
+    pub updated_last_7_days: usize,
+    pub total_words: usize,
+    pub avg_words: usize,
+    pub total_images: usize,
+    pub total_links: usize,
+    pub complete_count: usize,
+    pub completeness_rate: usize,
+    pub todo_done: usize,
+    pub todo_pending: usize,
+    pub by_status: HashMap<String, usize>,
+    pub tags: Vec<TagCount>,
+    pub trend_14_days: Vec<DashboardTrendPoint>,
+    pub recent_projects: Vec<DashboardRecentProject>,
+    pub pending_tasks: Vec<DashboardPendingTask>,
+    pub incomplete_projects: Vec<DashboardIncompleteProject>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HotUpdateManifest {
+    pub version: String,
+    pub min_shell_version: String,
+    pub asset_name: String,
+    pub sha256: String,
+    pub size: u64,
+    pub published_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateState {
+    pub status: String,
+    pub current_version: String,
+    pub shell_version: String,
+    pub latest_version: String,
+    pub update_mode: String,
+    pub hot_asset_size: u64,
+    pub ignored_version: String,
+    pub is_hot_updated: bool,
+    pub release_notes: String,
+    pub release_url: String,
+    pub progress: u8,
+    pub transferred: u64,
+    pub total: u64,
+    pub bytes_per_second: u64,
+    pub can_auto_install: bool,
+    pub is_portable: bool,
+    pub platform: String,
+    pub message: String,
+}
