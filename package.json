@@ -1,6 +1,6 @@
 {
   "name": "project-archive-vault",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "minShellVersion": "2.3.0",
   "description": "项目档案库 - 本地桌面项目档案与富文本说明管理工具",
   "author": "csh",

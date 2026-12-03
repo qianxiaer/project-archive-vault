@@ -877,7 +877,7 @@ function formatDateShort(iso: string): string {
         <div
           class="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-sm flex flex-col"
         >
-          <div class="flex items-center justify-between gap-2 mb-3.5">
+          <div class="flex items-center justify-between gap-2 mb-3.5 shrink-0">
             <div class="inline-flex rounded-lg p-0.5 bg-slate-100 dark:bg-slate-800 text-xs">
               <button
                 type="button"
@@ -918,21 +918,23 @@ function formatDateShort(iso: string): string {
               <span>所有项目待办均已清零，或暂未添加待办清单</span>
             </div>
 
-            <div v-else class="space-y-2 overflow-y-auto max-h-72 pr-1">
-              <button
-                v-for="(task, idx) in data.pendingTasks"
-                :key="`${task.projectId}-${idx}`"
-                type="button"
-                class="w-full text-left p-2.5 rounded-xl border border-slate-100 dark:border-slate-800 hover:border-indigo-300 dark:hover:border-indigo-700 bg-slate-50/50 dark:bg-slate-800/40 transition-colors"
-                @click="emit('open-project', task.projectId)"
-              >
-                <div class="text-xs text-slate-800 dark:text-slate-100 line-clamp-2 leading-relaxed">
-                  {{ task.text }}
-                </div>
-                <div class="text-[11px] text-indigo-600 dark:text-indigo-400 mt-1 truncate">
-                  来自：{{ task.projectName }}
-                </div>
-              </button>
+            <div v-else class="relative flex-1 min-h-[280px]">
+              <div class="space-y-2 overflow-y-auto pr-1 max-h-[420px] lg:max-h-none lg:absolute lg:inset-0">
+                <button
+                  v-for="(task, idx) in data.pendingTasks"
+                  :key="`${task.projectId}-${idx}`"
+                  type="button"
+                  class="w-full text-left p-2.5 rounded-xl border border-slate-100 dark:border-slate-800 hover:border-indigo-300 dark:hover:border-indigo-700 bg-slate-50/50 dark:bg-slate-800/40 transition-colors"
+                  @click="emit('open-project', task.projectId)"
+                >
+                  <div class="text-xs text-slate-800 dark:text-slate-100 line-clamp-2 leading-relaxed">
+                    {{ task.text }}
+                  </div>
+                  <div class="text-[11px] text-indigo-600 dark:text-indigo-400 mt-1 truncate">
+                    来自：{{ task.projectName }}
+                  </div>
+                </button>
+              </div>
             </div>
           </template>
 
@@ -946,27 +948,29 @@ function formatDateShort(iso: string): string {
               <span>太棒了！全部在管档案均已填写描述与位置</span>
             </div>
 
-            <div v-else class="space-y-2 overflow-y-auto max-h-72 pr-1">
-              <button
-                v-for="inc in data.incompleteProjects"
-                :key="inc.id"
-                type="button"
-                class="w-full text-left p-2.5 rounded-xl border border-slate-100 dark:border-slate-800 hover:border-amber-300 dark:hover:border-amber-700 bg-slate-50/50 dark:bg-slate-800/40 flex items-center justify-between gap-2 transition-colors"
-                @click="emit('open-project', inc.id)"
-              >
-                <span class="text-xs font-medium text-slate-800 dark:text-slate-100 truncate">
-                  {{ inc.name }}
-                </span>
-                <div class="flex items-center gap-1 shrink-0">
-                  <span
-                    v-for="m in inc.missing"
-                    :key="m"
-                    class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300 text-[11px]"
-                  >
-                    缺{{ m }}
+            <div v-else class="relative flex-1 min-h-[280px]">
+              <div class="space-y-2 overflow-y-auto pr-1 max-h-[420px] lg:max-h-none lg:absolute lg:inset-0">
+                <button
+                  v-for="inc in data.incompleteProjects"
+                  :key="inc.id"
+                  type="button"
+                  class="w-full text-left p-2.5 rounded-xl border border-slate-100 dark:border-slate-800 hover:border-amber-300 dark:hover:border-amber-700 bg-slate-50/50 dark:bg-slate-800/40 flex items-center justify-between gap-2 transition-colors"
+                  @click="emit('open-project', inc.id)"
+                >
+                  <span class="text-xs font-medium text-slate-800 dark:text-slate-100 truncate">
+                    {{ inc.name }}
                   </span>
-                </div>
-              </button>
+                  <div class="flex items-center gap-1 shrink-0">
+                    <span
+                      v-for="m in inc.missing"
+                      :key="m"
+                      class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300 text-[11px]"
+                    >
+                      缺{{ m }}
+                    </span>
+                  </div>
+                </button>
+              </div>
             </div>
           </template>
         </div>
