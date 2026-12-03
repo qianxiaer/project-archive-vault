@@ -1,0 +1,440 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import type {
+  AppSettings,
+  DashboardData,
+  ProjectFilter,
+  ProjectRecord,
+  ProjectStats,
+  ProjectStatus
+} from '../shared/types'
+import ConfirmModal from './components/ConfirmModal.vue'
+import DashboardView from './components/DashboardView.vue'
+import ProjectDetail from './components/ProjectDetail.vue'
+import ProjectList from './components/ProjectList.vue'
+import SettingsModal from './components/SettingsModal.vue'
+import Sidebar from './components/Sidebar.vue'
+import { useTheme } from './composables/useTheme'
+import { useToast } from './composables/useToast'
+
+const { themeMode, isDark, initTheme, setTheme, toggleQuickTheme } = useTheme()
+const { toasts, showToast } = useToast()
+
+const filter = reactive<ProjectFilter>({
+  scope: 'all',
+  status: 'all',
+  tag: '',
+  keyword: '',
+  sortBy: 'updatedAt'
+})
+
+const viewMode = ref<'dashboard' | 'workspace'>('dashboard')
+const dashboardData = ref<DashboardData | null>(null)
+const dashboardLoading = ref(false)
+const projects = ref<ProjectRecord[]>([])
+const selectedId = ref<string | null>(null)
+const selectedProject = ref<ProjectRecord | null>(null)
+const loading = ref(false)
+const focusMode = ref(false)
+const showSettings = ref(false)
+const settings = ref<AppSettings | null>(null)
+
+const stats = ref<ProjectStats>({
+  all: 0,
+  pinned: 0,
+  work: 0,
+  personal: 0,
+  trash: 0,
+  byStatus: { active: 0, maintaining: 0, paused: 0, archived: 0 },
+  tags: []
+})
+
+const projectListRef = ref<InstanceType<typeof ProjectList> | null>(null)
+const projectDetailRef = ref<InstanceType<typeof ProjectDetail> | null>(null)
+
+const confirmState = reactive<{
+  visible: boolean
+  title: string
+  message: string
+  confirmText: string
+  danger: boolean
+  action: (() => Promise<void>) | null
+}>({
+  visible: false,
+  title: '',
+  message: '',
+  confirmText: '确认',
+  danger: false,
+  action: null
+})
+
+const availableTags = computed(() => stats.value.tags.map((t) => t.name))
+
+async function refreshDashboard(): Promise<void> {
+  dashboardLoading.value = true
+  try {
+    dashboardData.value = await window.vaultApi.getDashboardData()
+  } finally {
+    dashboardLoading.value = false
+  }
+}
+
+async function loadAll(preferredId?: string | null): Promise<void> {
+  loading.value = true
+  try {
+    const [list, st, dash] = await Promise.all([
+      window.vaultApi.listProjects({ ...filter }),
+      window.vaultApi.getStats(),
+      window.vaultApi.getDashboardData()
+    ])
+    projects.value = list
+    stats.value = st
+    dashboardData.value = dash
+
+    const targetId = preferredId !== undefined ? preferredId : selectedId.value
+    const matched = targetId ? list.find((p) => p.id === targetId) : undefined
+    if (matched) {
+      selectedId.value = matched.id
+      selectedProject.value = matched
+    } else if (list.length > 0) {
+      selectedId.value = list[0].id
+      selectedProject.value = list[0]
+    } else {
+      selectedId.value = null
+      selectedProject.value = null
+    }
+  } finally {
+    loading.value = false
+  }
+}
+
+async function selectDashboard(): Promise<void> {
+  await projectDetailRef.value?.flushSave()
+  focusMode.value = false
+  viewMode.value = 'dashboard'
+  void refreshDashboard()
+}
+
+async function selectScope(scope: ProjectFilter['scope']): Promise<void> {
+  await projectDetailRef.value?.flushSave()
+  viewMode.value = 'workspace'
+  filter.scope = scope
+  if (scope === 'trash') {
+    filter.status = 'all'
+    filter.tag = ''
+  } else if (scope === 'all') {
+    filter.status = 'all'
+    filter.tag = ''
+  }
+  await loadAll(null)
+}
+
+async function selectStatus(status: ProjectStatus | 'all'): Promise<void> {
+  await projectDetailRef.value?.flushSave()
+  viewMode.value = 'workspace'
+  if (filter.scope === 'trash') filter.scope = 'all'
+  filter.status = status
+  await loadAll(null)
+}
+
+async function selectTag(tag: string): Promise<void> {
+  await projectDetailRef.value?.flushSave()
+  viewMode.value = 'workspace'
+  if (filter.scope === 'trash') filter.scope = 'all'
+  filter.tag = tag
+  await loadAll(null)
+}
+
+async function openProjectFromDashboard(id: string): Promise<void> {
+  filter.scope = 'all'
+  filter.status = 'all'
+  filter.tag = ''
+  filter.keyword = ''
+  viewMode.value = 'workspace'
+  await loadAll(id)
+}
+
+async function openLocationFromDashboard(target: string): Promise<void> {
+  const res = await window.vaultApi.openLocation(target)
+  if (!res.ok) {
+    showToast(res.message || '无法打开位置', 'error')
+  }
+}
+
+let searchDebounce: number | null = null
+function onKeywordChange(kw: string): void {
+  filter.keyword = kw
+  if (searchDebounce) window.clearTimeout(searchDebounce)
+  searchDebounce = window.setTimeout(() => {
+    void loadAll()
+  }, 150)
+}
+
+function onSortByChange(sortBy: 'updatedAt' | 'createdAt' | 'name'): void {
+  filter.sortBy = sortBy
+  void loadAll()
+}
+
+async function selectProject(id: string): Promise<void> {
+  if (selectedId.value === id) return
+  await projectDetailRef.value?.flushSave()
+  const found = projects.value.find((p) => p.id === id)
+  if (found) {
+    selectedId.value = id
+    selectedProject.value = found
+  } else {
+    selectedId.value = id
+    selectedProject.value = await window.vaultApi.getProject(id)
+  }
+}
+
+async function createProject(): Promise<void> {
+  await projectDetailRef.value?.flushSave()
+  viewMode.value = 'workspace'
+  if (filter.scope === 'trash') {
+    filter.scope = 'all'
+    filter.status = 'all'
+    filter.tag = ''
+  }
+  const initialType = filter.scope === 'personal' ? 'personal' : 'work'
+  const created = await window.vaultApi.createProject({
+    name: '新建项目档案',
+    type: initialType,
+    status: 'active'
+  })
+  await loadAll(created.id)
+  showToast('已创建新档案', 'success')
+}
+
+async function onProjectSaved(updated: ProjectRecord): Promise<void> {
+  const idx = projects.value.findIndex((p) => p.id === updated.id)
+  if (idx >= 0) {
+    projects.value[idx] = updated
+  }
+  if (selectedProject.value?.id === updated.id) {
+    selectedProject.value = updated
+  }
+  const [st, dash] = await Promise.all([
+    window.vaultApi.getStats(),
+    window.vaultApi.getDashboardData()
+  ])
+  stats.value = st
+  dashboardData.value = dash
+}
+
+async function togglePin(id: string): Promise<void> {
+  const updated = await window.vaultApi.togglePin(id)
+  await loadAll(updated.id)
+  showToast(updated.isPinned ? '已置顶项目' : '已取消置顶', 'info')
+}
+
+async function softDelete(id: string): Promise<void> {
+  await window.vaultApi.softDeleteProject(id)
+  await loadAll(null)
+  showToast('已移入回收站，可随时恢复', 'info')
+}
+
+async function restoreProject(id: string): Promise<void> {
+  await window.vaultApi.restoreProject(id)
+  await loadAll(null)
+  showToast('档案已恢复', 'success')
+}
+
+function requestHardDelete(id: string): void {
+  confirmState.visible = true
+  confirmState.title = '彻底删除项目档案'
+  confirmState.message = '彻底删除后该档案将无法恢复，确定要继续吗？'
+  confirmState.confirmText = '彻底删除'
+  confirmState.danger = true
+  confirmState.action = async () => {
+    await window.vaultApi.hardDeleteProject(id)
+    await loadAll(null)
+    showToast('已彻底删除', 'info')
+  }
+}
+
+function requestEmptyTrash(): void {
+  confirmState.visible = true
+  confirmState.title = '清空回收站'
+  confirmState.message = `确定永久删除回收站中的全部 ${stats.value.trash} 条项目档案吗？此操作不可撤销。`
+  confirmState.confirmText = '确认清空'
+  confirmState.danger = true
+  confirmState.action = async () => {
+    const count = await window.vaultApi.emptyTrash()
+    await loadAll(null)
+    showToast(`已清空回收站（共 ${count} 条）`, 'info')
+  }
+}
+
+function requestImportConfirm(callback: () => Promise<void>): void {
+  confirmState.visible = true
+  confirmState.title = '确认导入备份包'
+  confirmState.message =
+    '导入备份包将替换当前档案库数据（系统会自动先将当前数据库备份为 .bak 文件）。确定继续选择备份文件吗？'
+  confirmState.confirmText = '选择备份文件'
+  confirmState.danger = false
+  confirmState.action = callback
+}
+
+async function runConfirmAction(): Promise<void> {
+  const fn = confirmState.action
+  confirmState.visible = false
+  confirmState.action = null
+  if (fn) await fn()
+}
+
+function handleGlobalKeydown(e: KeyboardEvent): void {
+  if (!(e.ctrlKey || e.metaKey)) return
+  const key = e.key.toLowerCase()
+  if (key === 'n') {
+    e.preventDefault()
+    void createProject()
+  } else if (key === 'k') {
+    e.preventDefault()
+    if (focusMode.value) focusMode.value = false
+    if (viewMode.value !== 'workspace') {
+      viewMode.value = 'workspace'
+      void nextTick(() => {
+        projectListRef.value?.focusSearch()
+      })
+    } else {
+      projectListRef.value?.focusSearch()
+    }
+  } else if (key === 's') {
+    e.preventDefault()
+    void projectDetailRef.value?.flushSave().then(() => {
+      showToast('已保存', 'success', 1500)
+    })
+  }
+}
+
+function handleBeforeUnload(): void {
+  void projectDetailRef.value?.flushSave()
+}
+
+onMounted(async () => {
+  const loadedSettings = await window.vaultApi.getSettings()
+  settings.value = loadedSettings
+  initTheme(loadedSettings.theme)
+  await loadAll()
+  window.addEventListener('keydown', handleGlobalKeydown)
+  window.addEventListener('beforeunload', handleBeforeUnload)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleGlobalKeydown)
+  window.removeEventListener('beforeunload', handleBeforeUnload)
+})
+</script>
+
+<template>
+  <div class="h-screen w-screen flex overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+    <!-- 左栏导航 -->
+    <Sidebar
+      v-show="!focusMode"
+      :stats="stats"
+      :filter="filter"
+      :is-dark="isDark"
+      :view-mode="viewMode"
+      @create="createProject"
+      @select-dashboard="selectDashboard"
+      @select-scope="selectScope"
+      @select-status="selectStatus"
+      @select-tag="selectTag"
+      @open-settings="showSettings = true"
+      @toggle-theme="toggleQuickTheme"
+    />
+
+    <!-- 数据总览大屏模式 -->
+    <DashboardView
+      v-if="viewMode === 'dashboard'"
+      :data="dashboardData"
+      :loading="dashboardLoading"
+      @refresh="refreshDashboard"
+      @create="createProject"
+      @enter-workspace="selectScope('all')"
+      @open-project="openProjectFromDashboard"
+      @filter-scope="selectScope"
+      @filter-status="selectStatus"
+      @filter-tag="selectTag"
+      @open-location="openLocationFromDashboard"
+    />
+
+    <!-- 三栏档案管理与编辑模式 -->
+    <template v-else>
+      <!-- 中栏列表 -->
+      <ProjectList
+        v-show="!focusMode"
+        ref="projectListRef"
+        :projects="projects"
+        :selected-id="selectedId"
+        :filter="filter"
+        :loading="loading"
+        @select="selectProject"
+        @update:keyword="onKeywordChange"
+        @update:sort-by="onSortByChange"
+        @create="createProject"
+        @empty-trash="requestEmptyTrash"
+      />
+
+      <!-- 右栏详情与富文本编辑器 -->
+      <ProjectDetail
+        ref="projectDetailRef"
+        :project="selectedProject"
+        :available-tags="availableTags"
+        :focus-mode="focusMode"
+        :has-ai-key="Boolean(settings?.ai?.hasApiKey)"
+        @saved="onProjectSaved"
+        @toggle-pin="togglePin"
+        @soft-delete="softDelete"
+        @restore="restoreProject"
+        @hard-delete="requestHardDelete"
+        @toggle-focus="focusMode = !focusMode"
+        @open-settings="showSettings = true"
+        @notify="showToast($event.message, $event.type)"
+      />
+    </template>
+
+    <!-- 设置与备份弹窗 -->
+    <SettingsModal
+      :visible="showSettings"
+      :settings="settings"
+      :theme-mode="themeMode"
+      @close="showSettings = false"
+      @change-theme="setTheme"
+      @settings-updated="settings = $event"
+      @data-changed="loadAll(null)"
+      @notify="showToast($event.message, $event.type)"
+      @request-import-confirm="requestImportConfirm"
+    />
+
+    <!-- 二次确认弹窗 -->
+    <ConfirmModal
+      :visible="confirmState.visible"
+      :title="confirmState.title"
+      :message="confirmState.message"
+      :confirm-text="confirmState.confirmText"
+      :danger="confirmState.danger"
+      @confirm="runConfirmAction"
+      @cancel="confirmState.visible = false"
+    />
+
+    <!-- 全局轻提示 -->
+    <div class="fixed bottom-4 right-5 z-50 flex flex-col gap-2 pointer-events-none">
+      <div
+        v-for="t in toasts"
+        :key="t.id"
+        class="px-3.5 py-2 rounded-lg shadow-lg text-xs font-medium border backdrop-blur-sm max-w-sm"
+        :class="
+          t.type === 'error'
+            ? 'bg-rose-600 text-white border-rose-500'
+            : t.type === 'success'
+              ? 'bg-emerald-600 text-white border-emerald-500'
+              : 'bg-slate-800 text-white border-slate-700'
+        "
+      >
+        {{ t.message }}
+      </div>
+    </div>
+  </div>
+</template>

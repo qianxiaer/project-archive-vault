@@ -1,0 +1,37 @@
+appId: com.antigravity.project-archive-vault
+productName: 项目档案库
+copyright: Copyright © 2026 Antigravity
+directories:
+  buildResources: build
+  output: release
+files:
+  - out/**/*
+  - package.json
+  - '!node_modules/sql.js/dist/sql-asm*'
+  - '!node_modules/sql.js/dist/*debug*'
+  - '!node_modules/sql.js/dist/*.wasm'
+  - '!node_modules/sql.js/dist/worker*'
+asar: true
+extraResources:
+  - from: node_modules/sql.js/dist/sql-wasm.wasm
+    to: sql-wasm.wasm
+  - from: build/icon.png
+    to: icon.png
+win:
+  icon: build/icon.ico
+  target:
+    - target: portable
+      arch:
+        - x64
+    - target: nsis
+      arch:
+        - x64
+portable:
+  artifactName: 项目档案库-便携版-${version}.exe
+nsis:
+  artifactName: 项目档案库-安装包-${version}.exe
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: 项目档案库
