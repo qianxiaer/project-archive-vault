@@ -285,6 +285,14 @@ pub fn extract_hot_zip_safely(
     Ok(target_dir.join("index.html"))
 }
 
+struct CheckingGuard<'a>(&'a AtomicBool);
+
+impl Drop for CheckingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 pub struct AppUpdaterService {
     state: Mutex<UpdateState>,
     config_service: Arc<ConfigService>,
@@ -296,6 +304,8 @@ pub struct AppUpdaterService {
     downloaded_installer_path: Mutex<Option<PathBuf>>,
     boot_confirmed: AtomicBool,
     boot_generation: AtomicU64,
+    is_checking: AtomicBool,
+    last_checked_at: Mutex<Option<Instant>>,
 }
 
 impl AppUpdaterService {
@@ -357,7 +367,29 @@ impl AppUpdaterService {
             downloaded_installer_path: Mutex::new(None),
             boot_confirmed: AtomicBool::new(true),
             boot_generation: AtomicU64::new(0),
+            is_checking: AtomicBool::new(false),
+            last_checked_at: Mutex::new(None),
         }
+    }
+
+    pub fn should_run_auto_check(&self, min_interval: Duration) -> bool {
+        if self.is_checking.load(Ordering::SeqCst) {
+            return false;
+        }
+        let status = self.state.lock().unwrap().status.clone();
+        if matches!(
+            status.as_str(),
+            "checking" | "available" | "downloading" | "applying" | "downloaded"
+        ) {
+            return false;
+        }
+        let guard = self.last_checked_at.lock().unwrap();
+        if let Some(last) = *guard {
+            if last.elapsed() < min_interval {
+                return false;
+            }
+        }
+        true
     }
 
     fn read_active_hot(active_file: &Path, shell_version: &str) -> Option<(String, PathBuf)> {
@@ -486,18 +518,25 @@ impl AppUpdaterService {
         if matches!(
             cur_status.as_str(),
             "downloading" | "applying" | "downloaded"
-        ) {
+        ) || (silent && cur_status == "available")
+        {
             return ActionResult::success(self.get_state());
         }
+        if self.is_checking.swap(true, Ordering::SeqCst) {
+            return ActionResult::success(self.get_state());
+        }
+        let _checking_guard = CheckingGuard(&self.is_checking);
 
         let current_ver = self.state.lock().unwrap().current_version.clone();
         let shell_ver = self.state.lock().unwrap().shell_version.clone();
         let ua = format!("ProjectArchiveVault/{current_ver}");
 
-        self.patch_state(Some(app), |s| {
-            s.status = "checking".to_string();
-            s.message = "正在检查新版本...".to_string();
-        });
+        if !silent {
+            self.patch_state(Some(app), |s| {
+                s.status = "checking".to_string();
+                s.message = "正在检查新版本...".to_string();
+            });
+        }
 
         let mut used_redirect_fallback = false;
         let mut latest_ver = String::new();
@@ -517,6 +556,7 @@ impl AppUpdaterService {
             Ok(res) => {
                 let status_code = res.status().as_u16();
                 if status_code == 404 {
+                    *self.last_checked_at.lock().unwrap() = Some(Instant::now());
                     let next = self.patch_state(Some(app), |s| {
                         s.status = "not-available".to_string();
                         s.latest_version = current_ver.clone();
@@ -643,6 +683,7 @@ impl AppUpdaterService {
                     size: hot_zip_size,
                 });
                 *self.pending_installer.lock().unwrap() = None;
+                *self.last_checked_at.lock().unwrap() = Some(Instant::now());
                 let next = self.patch_state(Some(app), |s| {
                     s.status = "available".to_string();
                     s.update_mode = "hot".to_string();
@@ -718,6 +759,7 @@ impl AppUpdaterService {
             let installer_size = matched_installer.as_ref().map(|p| p.size).unwrap_or(0);
             *self.pending_installer.lock().unwrap() = matched_installer;
 
+            *self.last_checked_at.lock().unwrap() = Some(Instant::now());
             let next = self.patch_state(Some(app), |s| {
                 s.status = "available".to_string();
                 s.update_mode = "full".to_string();
@@ -735,6 +777,7 @@ impl AppUpdaterService {
             return ActionResult::success(next);
         }
 
+        *self.last_checked_at.lock().unwrap() = Some(Instant::now());
         let next = self.patch_state(Some(app), |s| {
             s.status = "not-available".to_string();
             s.latest_version = if latest_ver.is_empty() {
@@ -1129,6 +1172,7 @@ impl AppUpdaterService {
         }
         *self.pending_hot.lock().unwrap() = None;
 
+        *self.last_checked_at.lock().unwrap() = Some(Instant::now());
         let next = self.patch_state(Some(app), |s| {
             s.status = "not-available".to_string();
             s.current_version = pkg.version.clone();
@@ -1282,5 +1326,28 @@ mod tests {
             parsed.assets.get("windows-x64").unwrap().asset_name,
             "ProjectArchiveVault-Setup-2.1.0-x64.exe"
         );
+    }
+
+    #[test]
+    fn test_should_run_auto_check_throttle_and_states() {
+        let base = std::env::temp_dir().join(format!("vault_upd_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let cfg = Arc::new(ConfigService::with_options(base.clone(), false));
+        let svc = AppUpdaterService::new(base.clone(), "2.3.0".to_string(), cfg);
+
+        assert!(svc.should_run_auto_check(Duration::from_secs(600)));
+
+        *svc.last_checked_at.lock().unwrap() = Some(Instant::now());
+        assert!(!svc.should_run_auto_check(Duration::from_secs(600)));
+        assert!(svc.should_run_auto_check(Duration::from_secs(0)));
+
+        svc.is_checking.store(true, Ordering::SeqCst);
+        assert!(!svc.should_run_auto_check(Duration::from_secs(0)));
+        svc.is_checking.store(false, Ordering::SeqCst);
+
+        svc.state.lock().unwrap().status = "available".to_string();
+        assert!(!svc.should_run_auto_check(Duration::from_secs(0)));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

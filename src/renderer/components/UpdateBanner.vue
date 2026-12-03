@@ -84,6 +84,10 @@ const formattedNotes = computed(() => {
   return raw
     .replace(/^##\s*项目档案库\s+v?[^\r\n]+\s*/i, '')
     .replace(/^###\s*/gm, '')
+    .replace(/\*\*(.+?)\*\*/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/^\s{2,}-\s+/gm, '  ◦ ')
+    .replace(/^-\s+/gm, '• ')
     .trim()
 })
 

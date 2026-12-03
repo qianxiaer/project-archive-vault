@@ -153,13 +153,13 @@ jobs:
           npm run typecheck
           cd src-tauri && cargo test
 
-      - name: Build macOS Apple Silicon (arm64) DMG
-        run: npm run tauri -- build --target aarch64-apple-darwin --bundles dmg
+      - name: Build macOS Apple Silicon (arm64) App
+        run: npm run tauri -- build --target aarch64-apple-darwin --bundles app
 
-      - name: Build macOS Intel (x64) DMG
-        run: npm run tauri -- build --target x86_64-apple-darwin --bundles dmg
+      - name: Build macOS Intel (x64) App
+        run: npm run tauri -- build --target x86_64-apple-darwin --bundles app
 
-      - name: Upload macOS DMG artifacts
+      - name: Ad-hoc codesign, package DMG and upload macOS artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -167,10 +167,23 @@ jobs:
         shell: bash
         run: |
           mkdir -p upload-mac
-          ARM_DMG=$(ls src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg | head -n 1)
-          X64_DMG=$(ls src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg | head -n 1)
-          cp "$ARM_DMG" "upload-mac/ProjectArchiveVault-${VER}-arm64.dmg"
-          cp "$X64_DMG" "upload-mac/ProjectArchiveVault-${VER}-x64.dmg"
+          package_dmg() {
+            local target="$1"
+            local arch_tag="$2"
+            local app_path
+            app_path=$(ls -d src-tauri/target/${target}/release/bundle/macos/*.app | head -n 1)
+            codesign --force --deep --sign - "$app_path"
+            codesign --verify --deep --strict --verbose=2 "$app_path"
+            local stage="dmg-stage-${arch_tag}"
+            rm -rf "$stage"
+            mkdir -p "$stage"
+            cp -R "$app_path" "$stage/"
+            ln -s /Applications "$stage/Applications"
+            hdiutil create -volname "项目档案库" -srcfolder "$stage" -ov -format UDZO "upload-mac/ProjectArchiveVault-${VER}-${arch_tag}.dmg"
+            rm -rf "$stage"
+          }
+          package_dmg aarch64-apple-darwin arm64
+          package_dmg x86_64-apple-darwin x64
           gh release upload "$TAG" upload-mac/* --clobber || (echo "Retrying macOS upload in 15s..." && sleep 15 && gh release upload "$TAG" upload-mac/* --clobber)
 
   publish:

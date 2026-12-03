@@ -862,6 +862,21 @@ pub fn run() {
                         }
                     }
                 }
+                tauri::WindowEvent::Focused(true) => {
+                    if !cfg!(debug_assertions) {
+                        let st = app_evt.state::<AppState>();
+                        if st
+                            .updater
+                            .should_run_auto_check(std::time::Duration::from_secs(600))
+                        {
+                            let updater_focus = Arc::clone(&st.updater);
+                            let handle_focus = app_evt.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = updater_focus.check_for_updates(&handle_focus, true).await;
+                            });
+                        }
+                    }
+                }
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     let st = app_evt.state::<AppState>();
                     persist_window_state(&win_evt, &st);
@@ -900,7 +915,22 @@ pub fn run() {
             if !cfg!(debug_assertions) {
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-                    let _ = updater_bg.check_for_updates(&handle, true).await;
+                    let first = updater_bg.check_for_updates(&handle, true).await;
+                    if !first.ok {
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        if updater_bg.should_run_auto_check(std::time::Duration::from_secs(0)) {
+                            let _ = updater_bg.check_for_updates(&handle, true).await;
+                        }
+                    }
+                    // 常驻后台每 30 分钟主动静默检测一次新版本（结合 25 分钟冷却避让刚聚焦触发）
+                    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1800));
+                    ticker.tick().await;
+                    loop {
+                        ticker.tick().await;
+                        if updater_bg.should_run_auto_check(std::time::Duration::from_secs(1500)) {
+                            let _ = updater_bg.check_for_updates(&handle, true).await;
+                        }
+                    }
                 });
             }
 

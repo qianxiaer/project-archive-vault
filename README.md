@@ -3,6 +3,8 @@
 本地优先的桌面项目档案与富文本说明管理工具，基于 **Rust + Tauri 2 + Vue 3 + TypeScript + Vite** 构建，安装包体积极小（仅数 MB）、内存占用低，帮助开发者集中整理工作与个人项目的位置路径、扩展链接、状态标签、富文本文档及本地截图附件。
 
 > 安装包下载：前往 [GitHub Releases](https://github.com/qianxiaer/project-archive-vault/releases) 获取 Windows 安装包与 macOS `.dmg`。
+>
+> macOS 提示：未公证的开源应用从浏览器下载后首次打开若提示“已损坏，无法打开”，将 `项目档案库.app` 拖入「应用程序」后在终端运行 `xattr -cr /Applications/项目档案库.app` 移除下载隔离属性即可。
 
 ## 核心功能
 
