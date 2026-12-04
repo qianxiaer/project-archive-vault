@@ -57,12 +57,13 @@ pub fn normalize_chat_completions_url(base_url: &str) -> String {
     }
 }
 
-pub fn protect_vault_images(html: &str) -> (String, Vec<String>) {
+pub fn protect_vault_images(content: &str) -> (String, Vec<String>) {
     static RE_IMG: OnceLock<Regex> = OnceLock::new();
-    let re = RE_IMG.get_or_init(|| Regex::new(r"(?i)<img\b[^>]*>").unwrap());
+    let re = RE_IMG
+        .get_or_init(|| Regex::new(r"(?i)(?:!\[[^\]]*\]\([^\)\r\n]+\)|<img\b[^>]*>)").unwrap());
     let mut images = Vec::new();
     let masked = re
-        .replace_all(html, |caps: &regex::Captures| {
+        .replace_all(content, |caps: &regex::Captures| {
             let idx = images.len();
             images.push(caps[0].to_string());
             format!("[[VAULT_IMG_{idx}]]")
@@ -71,15 +72,15 @@ pub fn protect_vault_images(html: &str) -> (String, Vec<String>) {
     (masked, images)
 }
 
-pub fn restore_vault_images(html: &str, images: &[String]) -> String {
+pub fn restore_vault_images(content: &str, images: &[String]) -> String {
     if images.is_empty() {
-        return html.to_string();
+        return content.to_string();
     }
     static RE_PH: OnceLock<Regex> = OnceLock::new();
     let re = RE_PH.get_or_init(|| Regex::new(r"\[\[VAULT_IMG_(\d+)\]\]").unwrap());
     let mut used = HashSet::new();
     let mut result = re
-        .replace_all(html, |caps: &regex::Captures| {
+        .replace_all(content, |caps: &regex::Captures| {
             if let Ok(idx) = caps[1].parse::<usize>() {
                 if idx < images.len() {
                     used.insert(idx);
@@ -93,11 +94,11 @@ pub fn restore_vault_images(html: &str, images: &[String]) -> String {
     let mut missing = Vec::new();
     for (i, img) in images.iter().enumerate() {
         if !used.contains(&i) {
-            missing.push(format!("<p>{img}</p>"));
+            missing.push(img.clone());
         }
     }
     if !missing.is_empty() {
-        result = format!("{}\n{}", result.trim(), missing.join("\n"));
+        result = format!("{}\n\n{}", result.trim(), missing.join("\n\n"));
     }
     result
 }
@@ -122,10 +123,35 @@ fn should_skip_secret_value(val: &str) -> bool {
     re.is_match(&lower)
 }
 
-pub fn protect_sensitive_values(html: &str) -> (String, Vec<String>) {
+pub fn protect_sensitive_values(content: &str) -> (String, Vec<String>) {
     let mut secrets: Vec<String> = Vec::new();
-    let mut masked = html.to_string();
+    let mut masked = content.to_string();
 
+    // 1) Markdown 表格行：| 数据库密码 | `rootPass88` |
+    static RE_MD_TABLE_SECRET: OnceLock<FancyRegex> = OnceLock::new();
+    let re_md_table = RE_MD_TABLE_SECRET.get_or_init(|| {
+        let pat = format!(
+            r"(?im)(^\s*\|?\s*(?:\*\*|__|`)?\s*(?:{SECRET_KEYS_PATTERN})\s*(?:\*\*|__|`)?\s*\|\s*(?:`|==|\*\*|__)?\s*)([^|\r\n`]{{2,128}}?)(\s*(?:`|==|\*\*|__)?\s*(?:\||$))"
+        );
+        FancyRegex::new(&pat).unwrap()
+    });
+    masked = re_md_table
+        .replace_all(&masked, |caps: &fancy_regex::Captures| {
+            let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+            let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let suffix = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+            if should_skip_secret_value(val) {
+                full.to_string()
+            } else {
+                let idx = secrets.len();
+                secrets.push(val.trim().to_string());
+                format!("{prefix}[[VAULT_SECRET_{idx}]]{suffix}")
+            }
+        })
+        .to_string();
+
+    // 2) 兼容 HTML 表格行：<td>密码</td><td>xxx</td>
     static RE_TABLE_SECRET: OnceLock<FancyRegex> = OnceLock::new();
     let re_table = RE_TABLE_SECRET.get_or_init(|| {
         let pat = format!(
@@ -133,7 +159,6 @@ pub fn protect_sensitive_values(html: &str) -> (String, Vec<String>) {
         );
         FancyRegex::new(&pat).unwrap()
     });
-
     masked = re_table
         .replace_all(&masked, |caps: &fancy_regex::Captures| {
             let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
@@ -150,15 +175,15 @@ pub fn protect_sensitive_values(html: &str) -> (String, Vec<String>) {
         })
         .to_string();
 
-    static RE_INLINE_SECRET: OnceLock<FancyRegex> = OnceLock::new();
-    let re_inline = RE_INLINE_SECRET.get_or_init(|| {
+    // 3) 兼容 HTML 行内凭据：<strong>密码</strong>: <code>xxx</code>
+    static RE_INLINE_HTML_SECRET: OnceLock<FancyRegex> = OnceLock::new();
+    let re_inline_html = RE_INLINE_HTML_SECRET.get_or_init(|| {
         let pat = format!(
-            r"(?i)((?:{SECRET_KEYS_PATTERN})(?:\s*</(?:strong|b|em|i|u|code|span|mark)>)*\s*[:：=]\s*(?:<(?:code|strong|b|em|i|u|mark|span)\b[^>]*>\s*)*)([^<\r\n]{{2,128}}?)(\s*(?:</(?:code|strong|b|em|i|u|mark|span)>\s*)*(?=$|\r|\n|</(?:p|li|td|th|div|blockquote)>|<br\b))"
+            r"(?i)((?:{SECRET_KEYS_PATTERN})(?:\s*</(?:strong|b|em|i|u|code|span|mark)>)*\s*[:：=]\s*(?:<(?:code|strong|b|em|i|u|mark|span)\b[^>]*>\s*)+)([^<\r\n]{{2,128}}?)(\s*(?:</(?:code|strong|b|em|i|u|mark|span)>\s*)+(?=$|\r|\n|</(?:p|li|td|th|div|blockquote)>|<br\b))"
         );
         FancyRegex::new(&pat).unwrap()
     });
-
-    masked = re_inline
+    masked = re_inline_html
         .replace_all(&masked, |caps: &fancy_regex::Captures| {
             let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
             let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
@@ -174,29 +199,46 @@ pub fn protect_sensitive_values(html: &str) -> (String, Vec<String>) {
         })
         .to_string();
 
+    // 4) Markdown 行内凭据：- **密码**：`DemoPass!2026` 或 password=xxx
+    static RE_MD_INLINE_SECRET: OnceLock<FancyRegex> = OnceLock::new();
+    let re_md_inline = RE_MD_INLINE_SECRET.get_or_init(|| {
+        let pat = format!(
+            r"(?im)((?:{SECRET_KEYS_PATTERN})(?:\*\*|__|`)?\s*[:：=]\s*(?:`|==|\*\*|__)?\s*)([^\r\n`]{{2,128}}?)(\s*(?:`|==|\*\*|__)?\s*$)"
+        );
+        FancyRegex::new(&pat).unwrap()
+    });
+    masked = re_md_inline
+        .replace_all(&masked, |caps: &fancy_regex::Captures| {
+            let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+            let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let suffix = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+            if should_skip_secret_value(val) || val.contains("</") {
+                full.to_string()
+            } else {
+                let idx = secrets.len();
+                secrets.push(val.trim().to_string());
+                format!("{prefix}[[VAULT_SECRET_{idx}]]{suffix}")
+            }
+        })
+        .to_string();
+
     (masked, secrets)
 }
 
-fn escape_html_basic(str_val: &str) -> String {
-    str_val
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-pub fn restore_sensitive_values(html: &str, secrets: &[String]) -> String {
+pub fn restore_sensitive_values(content: &str, secrets: &[String]) -> String {
     if secrets.is_empty() {
-        return html.to_string();
+        return content.to_string();
     }
     static RE_PH: OnceLock<Regex> = OnceLock::new();
     let re = RE_PH.get_or_init(|| Regex::new(r"\[\[VAULT_SECRET_(\d+)\]\]").unwrap());
     let mut used = HashSet::new();
     let mut result = re
-        .replace_all(html, |caps: &regex::Captures| {
+        .replace_all(content, |caps: &regex::Captures| {
             if let Ok(idx) = caps[1].parse::<usize>() {
                 if idx < secrets.len() {
                     used.insert(idx);
-                    return escape_html_basic(&secrets[idx]);
+                    return secrets[idx].clone();
                 }
             }
             caps[0].to_string()
@@ -206,143 +248,38 @@ pub fn restore_sensitive_values(html: &str, secrets: &[String]) -> String {
     let mut missing = Vec::new();
     for (i, sec) in secrets.iter().enumerate() {
         if !used.contains(&i) {
-            missing.push(format!("<p>保留凭据：<code>{}</code></p>", escape_html_basic(sec)));
+            missing.push(format!("- 保留凭据：`{sec}`"));
         }
     }
     if !missing.is_empty() {
-        result = format!("{}{}", result.trim(), missing.join(""));
+        result = format!("{}\n\n{}", result.trim(), missing.join("\n"));
     }
     result
 }
 
-fn normalize_table_block(table_inner: &str) -> String {
-    static RE_COLGROUP: OnceLock<Regex> = OnceLock::new();
-    static RE_THEAD: OnceLock<Regex> = OnceLock::new();
-    static RE_GAP: OnceLock<Regex> = OnceLock::new();
-    static RE_CELL: OnceLock<Regex> = OnceLock::new();
-    static RE_HAS_BLOCK: OnceLock<Regex> = OnceLock::new();
-    static RE_EMPTY_TR: OnceLock<Regex> = OnceLock::new();
-
-    let inner = RE_COLGROUP
-        .get_or_init(|| Regex::new(r"(?is)<colgroup\b[^>]*>.*?</colgroup>").unwrap())
-        .replace_all(table_inner, "");
-    let inner = RE_THEAD
-        .get_or_init(|| Regex::new(r"(?i)</?(?:thead|tbody|tfoot)\b[^>]*>").unwrap())
-        .replace_all(&inner, "");
-    let inner = RE_GAP
-        .get_or_init(|| Regex::new(r">\s+<").unwrap())
-        .replace_all(&inner, "><");
-    let inner = inner.trim();
-
-    let re_cell =
-        RE_CELL.get_or_init(|| Regex::new(r"(?is)<(th|td)\b([^>]*)>(.*?)</(?:th|td)>").unwrap());
-    let re_block = RE_HAS_BLOCK
-        .get_or_init(|| Regex::new(r"(?i)<(?:p|ul|ol|h[1-6]|blockquote|pre)\b").unwrap());
-
-    let inner = re_cell
-        .replace_all(inner, |caps: &regex::Captures| {
-            let tag = caps[1].to_lowercase();
-            let attrs = &caps[2];
-            let cell = caps[3].trim();
-            let wrapped = if cell.is_empty() {
-                "<p></p>".to_string()
-            } else if re_block.is_match(cell) {
-                cell.to_string()
-            } else {
-                format!("<p>{cell}</p>")
-            };
-            format!("<{tag}{attrs}>{wrapped}</{tag}>")
-        })
-        .to_string();
-
-    let inner = RE_EMPTY_TR
-        .get_or_init(|| Regex::new(r"(?i)<tr\b[^>]*>\s*</tr>").unwrap())
-        .replace_all(&inner, "");
-    let trimmed = inner.trim();
-    if trimmed.is_empty() {
-        String::new()
-    } else {
-        format!("<table><tbody>{trimmed}</tbody></table>")
-    }
-}
-
-pub fn normalize_tiptap_html(html: &str) -> String {
-    if html.is_empty() {
-        return String::new();
-    }
-    static RE_PRE: OnceLock<Regex> = OnceLock::new();
-    static RE_TABLE: OnceLock<Regex> = OnceLock::new();
-    static RE_STRUCT_GAP: OnceLock<FancyRegex> = OnceLock::new();
-    static RE_PRE_PH: OnceLock<Regex> = OnceLock::new();
-
-    let mut pre_blocks = Vec::new();
-    let out = RE_PRE
-        .get_or_init(|| Regex::new(r"(?is)<pre\b[^>]*>.*?</pre>").unwrap())
-        .replace_all(html, |caps: &regex::Captures| {
-            let idx = pre_blocks.len();
-            pre_blocks.push(caps[0].to_string());
-            format!("[[VAULT_PRE_{idx}]]")
-        })
-        .to_string();
-
-    let out = RE_TABLE
-        .get_or_init(|| Regex::new(r"(?is)<table\b[^>]*>(.*?)</table>").unwrap())
-        .replace_all(&out, |caps: &regex::Captures| normalize_table_block(&caps[1]))
-        .to_string();
-
-    let re_gap = RE_STRUCT_GAP.get_or_init(|| {
-        FancyRegex::new(
-            r"(?i)(</?(?:ul|ol|li|blockquote|p|h[1-6]|hr|div|table|tbody|tr|th|td)\b[^>]*>)\s+(?=</?(?:ul|ol|li|blockquote|p|h[1-6]|hr|div|table|tbody|tr|th|td)\b[^>]*>)"
-        ).unwrap()
-    });
-    let out = re_gap.replace_all(&out, "$1").to_string();
-
-    let out = RE_PRE_PH
-        .get_or_init(|| Regex::new(r"\[\[VAULT_PRE_(\d+)\]\]").unwrap())
-        .replace_all(&out, |caps: &regex::Captures| {
-            if let Ok(idx) = caps[1].parse::<usize>() {
-                if idx < pre_blocks.len() {
-                    return pre_blocks[idx].clone();
-                }
-            }
-            caps[0].to_string()
-        })
-        .to_string();
-
-    out.trim().to_string()
-}
-
-pub fn clean_ai_html_response(raw: &str) -> String {
-    let mut out = raw.trim().to_string();
-
+pub fn clean_ai_markdown_response(raw: &str) -> String {
     static RE_THINK: OnceLock<Regex> = OnceLock::new();
-    static RE_FENCE: OnceLock<Regex> = OnceLock::new();
-    static RE_BODY: OnceLock<Regex> = OnceLock::new();
-    static RE_DANGEROUS: OnceLock<Regex> = OnceLock::new();
     static RE_DANGEROUS_SELF: OnceLock<Regex> = OnceLock::new();
-    static RE_ON_ATTR: OnceLock<Regex> = OnceLock::new();
-    static RE_JS_URL: OnceLock<Regex> = OnceLock::new();
-    static RE_HAS_BLOCK: OnceLock<Regex> = OnceLock::new();
-    static RE_PARA_SPLIT: OnceLock<Regex> = OnceLock::new();
 
-    out = RE_THINK
+    let mut out = RE_THINK
         .get_or_init(|| Regex::new(r"(?is)<think>.*?</think>").unwrap())
-        .replace_all(&out, "")
+        .replace_all(raw.trim(), "")
         .trim()
         .to_string();
 
-    if let Some(caps) = RE_FENCE
-        .get_or_init(|| Regex::new(r"(?is)^```(?:html|xml)?\s*\r?\n([\s\S]*?)\r?\n?```$").unwrap())
-        .captures(&out)
-    {
-        out = caps[1].trim().to_string();
-    }
-
-    if let Some(caps) = RE_BODY
-        .get_or_init(|| Regex::new(r"(?is)<body[^>]*>(.*?)</body>").unwrap())
-        .captures(&out)
-    {
-        out = caps[1].trim().to_string();
+    let lines: Vec<&str> = out.lines().collect();
+    if lines.len() >= 2 {
+        let first = lines[0].trim();
+        let last = lines[lines.len() - 1].trim();
+        let lower_first = first.to_ascii_lowercase();
+        if last == "```" {
+            let is_md_fence = lower_first == "```markdown" || lower_first == "```md";
+            let is_plain_outer_fence =
+                first == "```" && !lines[1..lines.len() - 1].iter().any(|l| l.trim_start().starts_with("```"));
+            if is_md_fence || is_plain_outer_fence {
+                out = lines[1..lines.len() - 1].join("\n").trim().to_string();
+            }
+        }
     }
 
     for tag in ["script", "style", "iframe", "object", "embed", "noscript"] {
@@ -350,53 +287,28 @@ pub fn clean_ai_html_response(raw: &str) -> String {
         let re = Regex::new(&pat).unwrap();
         out = re.replace_all(&out, "").to_string();
     }
-    let _ = RE_DANGEROUS;
     out = RE_DANGEROUS_SELF
         .get_or_init(|| Regex::new(r"(?i)<(?:script|iframe|object|embed)\b[^>]*/?>").unwrap())
         .replace_all(&out, "")
-        .to_string();
-    out = RE_ON_ATTR
-        .get_or_init(|| Regex::new(r#"(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#).unwrap())
-        .replace_all(&out, "")
-        .to_string();
-    out = RE_JS_URL
-        .get_or_init(|| Regex::new(r#"(?i)(href|src)\s*=\s*["']\s*javascript:[^"']*["']"#).unwrap())
-        .replace_all(&out, "$1=\"#\"")
         .trim()
         .to_string();
 
-    let has_block = RE_HAS_BLOCK
-        .get_or_init(|| Regex::new(r"(?i)<(?:p|h[1-6]|ul|ol|table|blockquote|pre)\b").unwrap())
-        .is_match(&out);
-    if !out.is_empty() && !has_block {
-        let re_split = RE_PARA_SPLIT.get_or_init(|| Regex::new(r"\n{2,}").unwrap());
-        out = re_split
-            .split(&out)
-            .map(|para| {
-                let escaped = escape_html_basic(para.trim()).replace('\n', "<br />");
-                format!("<p>{escaped}</p>")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
-
-    normalize_tiptap_html(&out)
+    out
 }
 
-pub fn build_prompts(input: &AiOptimizeInput, masked_html: &str) -> (String, String) {
+pub fn build_prompts(input: &AiOptimizeInput, masked_md: &str) -> (String, String) {
     let system_prompt = [
         "你是一名专业的软件项目档案与技术文档整理助手。",
-        "请直接输出可直接放入 Tiptap 富文本编辑器的干净语义化 HTML 片段。",
+        "请直接输出清晰、规范的 GitHub Flavored Markdown (GFM) 文档内容。",
         "严格要求：",
-        "1. 只输出 HTML 片段，禁止包含 ```html 代码围栏、<!DOCTYPE>、<html>、<head>、<body> 等外壳，也不要在前后添加解释性开场白或结束语。",
-        "2. 仅使用安全常用标签：<h2>, <h3>, <p>, <strong>, <em>, <u>, <s>, <mark>, <code>, <pre><code>...</code></pre>, <ul>, <ol>, <li>, <blockquote>, <table><tbody><tr><th>/<td>, <hr />, <a href=\"...\">。",
-        "3. 若输出表格，必须严格写成紧凑单行且不含 <thead>，单元格内用 <p> 包裹（例如：<table><tbody><tr><th><p>列1</p></th><th><p>列2</p></th></tr><tr><td><p>值1</p></td><td><p>值2</p></td></tr></tbody></table>），严禁在表格标签间加换行或缩进，也不要输出空表格行/列。",
-        "4. 界面上方表单已经单独展示了项目名称、类型、状态、描述和主位置，不要在“其他说明”中无故重复画一张仅展示项目名称/类型/状态的元信息表；请聚焦正文中实际的链接、环境、命令、架构、账号占位与待办。",
-        "5. 若输出待办事项列表，必须使用标准 Tiptap 任务清单格式：<ul data-type=\"taskList\"><li data-type=\"taskItem\" data-checked=\"false\"><p>待办内容</p></li></ul>。",
-        "6. 忠实保留原有技术事实、路径、命令、域名、端口号、版本号、链接与账号凭据，不得编造虚假数据。",
-        "7. 本软件为用户的个人本地离线档案库，严禁对账号、密码、密钥、内网地址等发表任何安全风险警告、轮换建议或合规说教；严禁自行添加“安全风险”“后续处理”“建议移除明文密码”等原文未提及的段落、高亮警示或待办事项；严禁对 [[VAULT_SECRET_0]] 等脱敏占位符进行截断、打码或删改，必须原样保留。",
-        "8. 若原文中出现 [[VAULT_IMG_0]] 等图片占位符，必须原样保留在合理位置，绝不能改写或删除。",
-        "9. 始终使用简体中文输出（技术名词与代码保持英文原样）。",
+        "1. 直接输出 Markdown 正文，禁止在最外层包裹 ```markdown ... ``` 代码围栏，也不要在前后添加解释性开场白或结束语。",
+        "2. 合理使用 Markdown 语法：## / ### 标题、**加粗**、==重点高亮==、`行内代码`、带语言标识的 ```bash / ```json 等代码块、无序/有序列表、> 引用块、--- 分隔线以及标准 GFM 表格（包含 | --- | --- | 表头分隔行）。",
+        "3. 界面上方表单已经单独展示了项目名称、类型、状态、描述和主位置，不要在“其他说明”中无故重复画一张仅展示项目名称/类型/状态的元信息表；请聚焦正文中实际的链接、环境、命令、架构、账号占位与待办。",
+        "4. 若输出待办事项列表，必须使用标准 Markdown 任务清单格式：- [ ] 待办内容 或 - [x] 已完成内容。",
+        "5. 忠实保留原有技术事实、路径、命令、域名、端口号、版本号、链接与账号凭据，不得编造虚假数据。",
+        "6. 本软件为用户的个人本地离线档案库，严禁对账号、密码、密钥、内网地址等发表任何安全风险警告、轮换建议或合规说教；严禁自行添加“安全风险”“后续处理”“建议移除明文密码”等原文未提及的段落、高亮警示或待办事项；严禁对 [[VAULT_SECRET_0]] 等脱敏占位符进行截断、打码或删改，必须原样保留。",
+        "7. 若原文中出现 [[VAULT_IMG_0]] 等图片占位符，必须原样保留在合理位置，绝不能改写或删除。",
+        "8. 始终使用简体中文输出（技术名词与代码保持英文原样）。",
     ]
     .join("\n");
 
@@ -432,7 +344,7 @@ pub fn build_prompts(input: &AiOptimizeInput, masked_html: &str) -> (String, Str
     let mode_task = match input.mode.as_str() {
         "structure" => "请对以下内容进行结构化排版：梳理清晰的二级/三级标题层级，把零散要点整理成无序/有序列表、参数表格或代码块；仅对原文明确提到的注意事项适度标注，仅在原文确实包含待办事项时整理待办清单，严禁自行杜撰风险警告或额外后续处理。",
         "polish" => "请对以下内容进行专业润色：修正错别字与口语化表达，增强条理性和技术文档可读性，保留全部技术细节与原有结构。",
-        "summary" => "请提炼以下内容的核心摘要，并输出「核心要点总结」与「待办行动清单（taskList）」。",
+        "summary" => "请提炼以下内容的核心摘要，并输出「核心要点总结」与「待办行动清单（Markdown `- [ ]` 列表）」。",
         "complete" => "请结合上方项目基础信息与现有笔记内容，补全并整理一份实用、精炼的项目档案说明（可涵盖：项目定位、关键位置与环境、核心命令/启动步骤、注意事项与待办清单；已有内容请保留并融入，不要丢弃）。",
         _ => custom_task.as_str(),
     };
@@ -448,12 +360,12 @@ pub fn build_prompts(input: &AiOptimizeInput, masked_html: &str) -> (String, Str
         parts.push(format!("【所属项目背景】\n{}", ctx_lines.join("\n")));
     }
     parts.push(format!("【优化任务{scope_hint}】\n{mode_task}"));
-    let body = if masked_html.trim().is_empty() {
-        "<p>（当前正文为空，请根据项目背景信息生成初始说明文档框架）</p>"
+    let body = if masked_md.trim().is_empty() {
+        "（当前正文为空，请根据项目背景信息生成初始 Markdown 说明文档框架）"
     } else {
-        masked_html
+        masked_md
     };
-    parts.push(format!("【待处理内容（HTML）】\n{body}"));
+    parts.push(format!("【待处理内容（Markdown）】\n{body}"));
 
     (system_prompt, parts.join("\n\n"))
 }
@@ -709,7 +621,7 @@ impl AiService {
         let content = data
             .as_ref()
             .and_then(|d| d.choices.as_ref()?.first()?.message.as_ref()?.content.as_ref());
-        let cleaned = clean_ai_html_response(&normalize_content_value(content));
+        let cleaned = clean_ai_markdown_response(&normalize_content_value(content));
         let re_tags = Regex::new(r"<[^>]+>").unwrap();
         let reply = re_tags.replace_all(&cleaned, "").trim().to_string();
 
@@ -736,9 +648,9 @@ impl AiService {
             return ActionResult::err("尚未配置 API Key，请先在「备份与设置」中填写。");
         }
 
-        let (img_masked, images) = protect_vault_images(&input.content_html);
-        let (masked_html, secrets) = protect_sensitive_values(&img_masked);
-        let (system_prompt, user_prompt) = build_prompts(&input, &masked_html);
+        let (img_masked, images) = protect_vault_images(&input.content_md);
+        let (masked_md, secrets) = protect_sensitive_values(&img_masked);
+        let (system_prompt, user_prompt) = build_prompts(&input, &masked_md);
         let url = normalize_chat_completions_url(&config.base_url);
         let model_name = config.model.trim().to_string();
 
@@ -961,12 +873,12 @@ impl AiService {
             return ActionResult::err("AI 未返回有效文本内容，请重试。");
         }
 
-        let cleaned = clean_ai_html_response(&raw_content);
+        let cleaned = clean_ai_markdown_response(&raw_content);
         let with_images = restore_vault_images(&cleaned, &images);
         let restored = restore_sensitive_values(&with_images, &secrets);
 
         ActionResult::success(AiOptimizeResult {
-            html: restored,
+            markdown: restored,
             model: model_name,
             protected_secret_count: Some(secrets.len()),
             usage,
@@ -980,54 +892,50 @@ mod tests {
 
     #[test]
     fn test_protect_and_restore_secrets_and_images() {
-        let html = r#"
-          <p>架构如下：</p><img src="vault-asset://media/a.png" alt="图1"><img src="vault-asset://media/b.png" />
-          <ul>
-            <li><strong>账号</strong>：demo@example.com</li>
-            <li><strong>密码</strong>：DemoPass!2026</li>
-            <li><strong>Password</strong>: <code>Abc&lt;999&gt;</code></li>
-          </ul>
-          <table><tbody><tr><td><p>数据库密码</p></td><td><p>rootPass88</p></td></tr></tbody></table>
-        "#;
+        let md = r#"
+架构如下：![图1](vault-asset://media/a.png) ![图2](vault-asset://media/b.png)
 
-        let (img_masked, images) = protect_vault_images(html);
+- **账号**：demo@example.com
+- **密码**：DemoPass!2026
+- **Password**: `Abc<999>`
+
+| 配置项 | 值 |
+| --- | --- |
+| 数据库密码 | `rootPass88` |
+"#;
+
+        let (img_masked, images) = protect_vault_images(md);
         assert_eq!(images.len(), 2);
         let (sec_masked, secrets) = protect_sensitive_values(&img_masked);
         assert_eq!(secrets.len(), 3);
         assert!(!sec_masked.contains("DemoPass!2026"));
+        assert!(!sec_masked.contains("Abc<999>"));
         assert!(!sec_masked.contains("rootPass88"));
         assert!(sec_masked.contains("demo@example.com"));
 
-        let partial = "<h2>说明</h2><p>[[VAULT_IMG_0]]</p><ul><li>账号：demo@example.com</li><li>密码：[[VAULT_SECRET_0]]</li><li>Password：<code>[[VAULT_SECRET_1]]</code></li></ul>";
+        let partial = "## 说明\n\n[[VAULT_IMG_0]]\n\n- 账号：demo@example.com\n- 密码：[[VAULT_SECRET_1]]\n- Password：`[[VAULT_SECRET_2]]`";
         let with_imgs = restore_vault_images(partial, &images);
         let restored = restore_sensitive_values(&with_imgs, &secrets);
-        assert!(restored.contains("vault-asset://media/a.png"));
-        assert!(restored.contains("vault-asset://media/b.png"));
+        assert!(restored.contains("![图1](vault-asset://media/a.png)"));
+        assert!(restored.contains("![图2](vault-asset://media/b.png)"));
         assert!(restored.contains("DemoPass!2026"));
+        assert!(restored.contains("Abc<999>"));
         assert!(restored.contains("rootPass88"));
     }
 
     #[test]
-    fn test_clean_ai_html_and_table_and_xss() {
-        let dirty = "<think>内部思考</think>\n```html\n<h2>标题</h2>\n<p onclick=\"alert(1)\">正文<script>evil()</script><a href=\"javascript:void(0)\">链接</a></p>\n```";
-        let cleaned = clean_ai_html_response(dirty);
+    fn test_clean_ai_markdown_and_xss() {
+        let dirty = "<think>内部思考</think>\n```markdown\n## 标题\n\n正文<script>evil()</script>\n\n```bash\necho ok\n```\n```";
+        let cleaned = clean_ai_markdown_response(dirty);
         assert!(!cleaned.contains("<think>"));
         assert!(!cleaned.contains("<script"));
-        assert!(!cleaned.contains("onclick"));
-        assert!(!cleaned.contains("javascript:"));
-        assert!(cleaned.contains("<h2>标题</h2>"));
+        assert!(cleaned.starts_with("## 标题"));
+        assert!(cleaned.contains("```bash\necho ok\n```"));
 
-        let indented_table = r#"
-          <table>
-            <thead><tr><th>项目</th><th>状态</th></tr></thead>
-            <tbody><tr><td>服务A</td><td>维护中</td></tr></tbody>
-          </table>
-          <pre><code>line1
-  line2</code></pre>
-        "#;
-        let norm = clean_ai_html_response(indented_table);
-        assert!(norm.contains("<table><tbody><tr><th><p>项目</p></th><th><p>状态</p></th></tr><tr><td><p>服务A</p></td><td><p>维护中</p></td></tr></tbody></table>"));
-        assert!(norm.contains("<pre><code>line1\n  line2</code></pre>"));
+        let multi_fence = "```bash\necho one\n```\n\n中间说明\n\n```bash\necho two\n```";
+        let kept = clean_ai_markdown_response(multi_fence);
+        assert!(kept.starts_with("```bash"));
+        assert!(kept.ends_with("```"));
     }
 
     #[test]
@@ -1036,11 +944,11 @@ mod tests {
         assert!(extract_sse_delta(": keep-alive").is_none());
         assert_eq!(extract_sse_delta("data: [DONE]").unwrap().done, true);
         let chunk = extract_sse_delta(
-            r#"data: {"choices":[{"delta":{"reasoning_content":"思考...","content":"<h2>Hi</h2>"}}],"usage":{"total_tokens":88}}"#,
+            r###"data: {"choices":[{"delta":{"reasoning_content":"思考...","content":"## Hi"}}],"usage":{"total_tokens":88}}"###,
         )
         .unwrap();
         assert_eq!(chunk.reasoning.as_deref(), Some("思考..."));
-        assert_eq!(chunk.content.as_deref(), Some("<h2>Hi</h2>"));
+        assert_eq!(chunk.content.as_deref(), Some("## Hi"));
         assert_eq!(chunk.usage.unwrap().2, Some(88));
     }
 }

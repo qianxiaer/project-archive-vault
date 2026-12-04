@@ -1,6 +1,6 @@
 # Project Archive Vault（项目档案库）
 
-本地优先的桌面项目档案与富文本说明管理工具，基于 **Rust + Tauri 2 + Vue 3 + TypeScript + Vite** 构建，安装包体积极小（仅数 MB）、内存占用低，帮助开发者集中整理工作与个人项目的位置路径、扩展链接、状态标签、富文本文档及本地截图附件。
+本地优先的桌面项目档案与 Markdown 说明管理工具，基于 **Rust + Tauri 2 + Vue 3 + TypeScript + Vite** 构建，安装包体积极小（仅数 MB）、内存占用低，帮助开发者集中整理工作与个人项目的位置路径、扩展链接、状态标签、Markdown 文档及本地截图附件。
 
 > 安装包下载：前往 [GitHub Releases](https://github.com/qianxiaer/project-archive-vault/releases) 获取 Windows 安装包与 macOS `.dmg`。
 >
@@ -10,10 +10,10 @@
 
 - **项目档案管理**
   - 支持工作（`work`）与个人（`personal`）分类、状态管理（`active` / `maintaining` / `paused` / `archived`）、多标签筛选与置顶。
-  - 支持按名称、描述、标签及富文本纯文本进行关键词检索，并提供回收站软删除、恢复与永久清空。
-- **富文本说明编辑器（Tiptap）**
-  - 支持标题、表格、代码块、文本高亮、下划线、文本对齐及任务清单（TaskList）。
-  - 支持粘贴或插入本地图片，自动落盘至数据目录下的 `attachments/` 并通过 `vault-asset://` 协议安全加载。
+  - 支持按名称、描述、标签及正文纯文本进行关键词检索，并提供回收站软删除、恢复与永久清空。
+- **轻量三模式 Markdown 编辑器**
+  - 支持「分栏实时预览」「纯源码」「纯阅读」一键切换，支持标题、GFM 表格、代码块、`==文本高亮==` 及可点击双向同步的任务清单（`- [ ]` / `- [x]`）。
+  - 支持粘贴或拖拽插入本地图片，自动落盘至数据目录下的 `attachments/` 并通过 `vault-asset://` 协议安全加载，支持双击图片全屏灯箱缩放与 H1–H3 大纲目录。
 - **主路径与扩展链接**
   - 支持本地目录/文件选择、本地路径及 URL 存在性检测，以及一键调用系统打开目标位置或目录。
 - **总览大屏（Dashboard）与快速更新**
@@ -29,9 +29,9 @@
 
 ## 技术栈
 
-- **桌面壳体与原生后端**：Rust、Tauri 2、`rusqlite`（原生 SQLite）、`reqwest`、`zip`、`keyring`
+- **桌面壳体与原生后端**：Rust、Tauri 2、`rusqlite`（原生 SQLite）、`pulldown-cmark`、`reqwest`、`zip`、`keyring`
 - **前端界面**：Vue 3、TypeScript、Vite、Tailwind CSS、`lucide-vue-next`
-- **富文本编辑**：Tiptap（StarterKit、Table、TaskList、Image、Highlight 等）
+- **Markdown 渲染与安全清洗**：`marked`、`DOMPurify`
 
 ## 快速开始
 

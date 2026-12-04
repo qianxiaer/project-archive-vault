@@ -52,6 +52,14 @@ fn re_img_tag() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)<img\b").unwrap())
 }
+fn re_md_img() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"!\[[^\]]*\]\([^\)\s]+\)").unwrap())
+}
+fn re_md_task() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\s*(?:[-*+]|\d+\.)\s+\[([ xX])\]\s+(.+)$").unwrap())
+}
 fn re_whitespace() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\s+").unwrap())
@@ -93,6 +101,52 @@ pub fn extract_tasks_from_html(html: &str) -> Vec<(String, bool)> {
         let text = re_whitespace().replace_all(&plain, " ").trim().to_string();
         if !text.is_empty() {
             tasks.push((text, checked));
+        }
+    }
+    tasks
+}
+
+pub fn markdown_to_plain_text(md: &str) -> String {
+    if md.trim().is_empty() {
+        return String::new();
+    }
+    let html = crate::backup::markdown_to_html(md);
+    html_to_plain_text(&html)
+}
+
+pub fn count_images_in_markdown(md: &str) -> usize {
+    if md.is_empty() {
+        return 0;
+    }
+    re_md_img().find_iter(md).count() + re_img_tag().find_iter(md).count()
+}
+
+pub fn extract_tasks_from_markdown(md: &str) -> Vec<(String, bool)> {
+    if md.is_empty() {
+        return Vec::new();
+    }
+    let mut tasks = Vec::new();
+    let mut in_fence = false;
+    for raw_line in md.lines() {
+        let trimmed = raw_line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(caps) = re_md_task().captures(raw_line) {
+            let checked = caps
+                .get(1)
+                .map(|m| m.as_str().eq_ignore_ascii_case("x"))
+                .unwrap_or(false);
+            let raw_text = caps.get(2).map(|m| m.as_str()).unwrap_or("").trim();
+            let plain = markdown_to_plain_text(raw_text);
+            let text = re_whitespace().replace_all(&plain, " ").trim().to_string();
+            if !text.is_empty() {
+                tasks.push((text, checked));
+            }
         }
     }
     tasks
@@ -167,6 +221,7 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectRecord> {
         extra_links,
         tags,
         notes_html: row.get("notes_html")?,
+        notes_md: row.get("notes_md").unwrap_or_default(),
         notes_text: row.get("notes_text")?,
         is_pinned: is_pinned == 1,
         is_deleted: is_deleted == 1,
@@ -201,6 +256,7 @@ fn init_schema_and_seed(conn: &Connection) -> Result<(), String> {
           extra_links TEXT NOT NULL DEFAULT '[]',
           tags TEXT NOT NULL DEFAULT '[]',
           notes_html TEXT NOT NULL DEFAULT '',
+          notes_md TEXT NOT NULL DEFAULT '',
           notes_text TEXT NOT NULL DEFAULT '',
           is_pinned INTEGER NOT NULL DEFAULT 0,
           is_deleted INTEGER NOT NULL DEFAULT 0,
@@ -221,6 +277,51 @@ fn init_schema_and_seed(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|e| format!("初始化数据库结构失败: {e}"))?;
 
+    // 兼容历史库：若缺少 notes_md 列则自动补齐，并将存量 notes_html 无损回填为 Markdown
+    let mut has_notes_md = false;
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(projects)")
+            .map_err(|e| format!("检查数据库字段失败: {e}"))?;
+        let cols = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| format!("读取数据库字段失败: {e}"))?;
+        for col in cols {
+            if col.map_err(|e| format!("解析字段名失败: {e}"))? == "notes_md" {
+                has_notes_md = true;
+                break;
+            }
+        }
+    }
+    if !has_notes_md {
+        conn.execute(
+            "ALTER TABLE projects ADD COLUMN notes_md TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(|e| format!("新增 notes_md 列失败: {e}"))?;
+    }
+
+    let mut legacy_rows: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id, notes_html FROM projects WHERE notes_md = '' AND notes_html != ''")
+            .map_err(|e| format!("查询待迁移历史项目失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| format!("读取待迁移历史项目失败: {e}"))?;
+        for item in rows {
+            legacy_rows.push(item.map_err(|e| format!("解析待迁移项目失败: {e}"))?);
+        }
+    }
+    for (id, html) in legacy_rows {
+        let md = crate::backup::html_to_markdown(&html);
+        conn.execute(
+            "UPDATE projects SET notes_md = ?1 WHERE id = ?2",
+            params![md, id],
+        )
+        .map_err(|e| format!("回填历史项目 Markdown 失败: {e}"))?;
+    }
+
     let seeded: Option<String> = conn
         .query_row("SELECT value FROM meta WHERE key = 'seeded'", [], |r| r.get(0))
         .ok();
@@ -235,27 +336,37 @@ fn init_schema_and_seed(conn: &Connection) -> Result<(), String> {
     if count == 0 {
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
-        let sample1_notes = r#"<h2>项目背景与核心说明</h2>
-<p>这是一个<strong>工作项目示例档案</strong>。你可以将日常开发或维护项目的关键信息集中保存在这里，避免“半年后找不到代码在哪、测试环境地址忘了、部署步骤散落各处”。</p>
-<h3>当前待办清单</h3>
-<ul data-type="taskList">
-  <li data-type="taskItem" data-checked="true"><label><input type="checkbox" checked="checked"><span></span></label><div><p>替换上方「主位置」为你的真实本地代码目录</p></div></li>
-  <li data-type="taskItem" data-checked="false"><label><input type="checkbox"><span></span></label><div><p>补充常用命令、部署注意项或直接 <code>Ctrl+V</code> 粘贴架构截图</p></div></li>
-</ul>
-<h3>常用启动与发布备注</h3>
-<pre><code># 后端打包
+        let sample1_notes_md = r#"## 项目背景与核心说明
+
+这是一个**工作项目示例档案**。你可以将日常开发或维护项目的关键信息集中保存在这里，避免“半年后找不到代码在哪、测试环境地址忘了、部署步骤散落各处”。
+
+### 当前待办清单
+
+- [x] 替换上方「主位置」为你的真实本地代码目录
+- [ ] 补充常用命令、部署注意项或直接 `Ctrl+V` 粘贴架构截图
+
+### 常用启动与发布备注
+
+```bash
+# 后端打包
 mvn clean package -DskipTests
 # 前端构建
-npm run build:prod</code></pre>
-<table><tbody>
-  <tr><th><p>环境</p></th><th><p>说明</p></th><th><p>备注</p></th></tr>
-  <tr><td><p>本地联调</p></td><td><p>端口 8080 / 5173</p></td><td><p>依赖内网 VPN</p></td></tr>
-  <tr><td><p>预发环境</p></td><td><p>Docker Compose 部署</p></td><td><p>发版前需同步 SQL 脚本</p></td></tr>
-</tbody></table>"#;
+npm run build:prod
+```
 
-        let sample2_notes = r#"<h2>功能规划与迭代日志</h2>
-<p>你可以在这里写技术选型理由、踩坑记录、打包命令或待优化想法。支持 <mark>高亮重点</mark>、代码块、表格和截图粘贴。</p>
-<blockquote><p>提示：左侧支持按「工作 / 自研」「状态」「标签」组合过滤，顶部按 <code>Ctrl+K</code> 可随时全局搜索富文本正文内容。</p></blockquote>"#;
+| 环境 | 说明 | 备注 |
+| --- | --- | --- |
+| 本地联调 | 端口 8080 / 5173 | 依赖内网 VPN |
+| 预发环境 | Docker Compose 部署 | 发版前需同步 SQL 脚本 |"#;
+
+        let sample2_notes_md = r#"## 功能规划与迭代日志
+
+你可以在这里写技术选型理由、踩坑记录、打包命令或待优化想法。支持 ==高亮重点==、代码块、表格和截图粘贴。
+
+> 提示：左侧支持按「工作 / 自研」「状态」「标签」组合过滤，顶部按 `Ctrl+K` 可随时全局搜索 Markdown 正文内容。"#;
+
+        let sample1_notes_html = crate::backup::markdown_to_html(sample1_notes_md);
+        let sample2_notes_html = crate::backup::markdown_to_html(sample2_notes_md);
 
         let s1_links = serde_json::to_string(&vec![
             ExtraLink {
@@ -276,8 +387,8 @@ npm run build:prod</code></pre>
         let s2_tags = serde_json::to_string(&vec!["自研项目", "Tauri", "工具"]).unwrap();
 
         conn.execute(
-            "INSERT INTO projects (id, name, type, status, description, location, extra_links, tags, notes_html, notes_text, is_pinned, is_deleted, deleted_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, 0, NULL, ?11, ?11)",
+            "INSERT INTO projects (id, name, type, status, description, location, extra_links, tags, notes_html, notes_md, notes_text, is_pinned, is_deleted, deleted_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, 0, NULL, ?12, ?12)",
             params![
                 Uuid::new_v4().to_string(),
                 "示例：智慧园区管理平台（工作）",
@@ -287,16 +398,17 @@ npm run build:prod</code></pre>
                 "D:\\Projects\\smart-park-platform",
                 s1_links,
                 s1_tags,
-                sample1_notes,
-                html_to_plain_text(sample1_notes),
+                sample1_notes_html,
+                sample1_notes_md,
+                markdown_to_plain_text(sample1_notes_md),
                 now
             ],
         )
         .map_err(|e| format!("写入示例数据1失败: {e}"))?;
 
         conn.execute(
-            "INSERT INTO projects (id, name, type, status, description, location, extra_links, tags, notes_html, notes_text, is_pinned, is_deleted, deleted_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', ?7, ?8, ?9, 0, 0, NULL, ?10, ?10)",
+            "INSERT INTO projects (id, name, type, status, description, location, extra_links, tags, notes_html, notes_md, notes_text, is_pinned, is_deleted, deleted_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', ?7, ?8, ?9, ?10, 0, 0, NULL, ?11, ?11)",
             params![
                 Uuid::new_v4().to_string(),
                 "示例：个人桌面效率工具集（自研）",
@@ -305,8 +417,9 @@ npm run build:prod</code></pre>
                 "个人自研工具、技术验证原型与迭代灵感记录，支持打标签和全文检索。",
                 "https://github.com/example/personal-toolkit",
                 s2_tags,
-                sample2_notes,
-                html_to_plain_text(sample2_notes),
+                sample2_notes_html,
+                sample2_notes_md,
+                markdown_to_plain_text(sample2_notes_md),
                 now
             ],
         )
@@ -443,11 +556,11 @@ impl VaultDatabase {
             .map(|s| s.to_string())
             .collect();
 
-        // 显式列查询：列表始终跳过大体积 notes_html；无搜索关键词时同步跳过 notes_text
+        // 显式列查询：列表始终跳过大体积 notes_html / notes_md；无搜索关键词时同步跳过 notes_text
         let select_cols = if keywords.is_empty() {
-            "id, name, type, status, description, location, extra_links, tags, '' AS notes_html, '' AS notes_text, is_pinned, is_deleted, deleted_at, created_at, updated_at"
+            "id, name, type, status, description, location, extra_links, tags, '' AS notes_html, '' AS notes_md, '' AS notes_text, is_pinned, is_deleted, deleted_at, created_at, updated_at"
         } else {
-            "id, name, type, status, description, location, extra_links, tags, '' AS notes_html, notes_text, is_pinned, is_deleted, deleted_at, created_at, updated_at"
+            "id, name, type, status, description, location, extra_links, tags, '' AS notes_html, '' AS notes_md, notes_text, is_pinned, is_deleted, deleted_at, created_at, updated_at"
         };
 
         let sql = format!(
@@ -498,6 +611,7 @@ impl VaultDatabase {
 
             // 列表项剥离正文，详情由 get_project 按需读取
             item.notes_html.clear();
+            item.notes_md.clear();
             item.notes_text.clear();
             out.push(item);
         }
@@ -540,8 +654,23 @@ impl VaultDatabase {
         let location = input.location.unwrap_or_default();
         let extra_links = normalize_extra_links(input.extra_links);
         let tags = normalize_tags(input.tags);
-        let notes_html = input.notes_html.unwrap_or_default();
-        let notes_text = html_to_plain_text(&notes_html);
+        let (notes_md, notes_html) = match (input.notes_md, input.notes_html) {
+            (Some(md), Some(html)) => (md, html),
+            (Some(md), None) => {
+                let html = crate::backup::markdown_to_html(&md);
+                (md, html)
+            }
+            (None, Some(html)) => {
+                let md = crate::backup::html_to_markdown(&html);
+                (md, html)
+            }
+            (None, None) => (String::new(), String::new()),
+        };
+        let notes_text = if !notes_md.is_empty() {
+            markdown_to_plain_text(&notes_md)
+        } else {
+            html_to_plain_text(&notes_html)
+        };
         let is_pinned = if input.is_pinned.unwrap_or(false) { 1 } else { 0 };
 
         {
@@ -549,8 +678,8 @@ impl VaultDatabase {
             guard
                 .conn
                 .execute(
-                    "INSERT INTO projects (id, name, type, status, description, location, extra_links, tags, notes_html, notes_text, is_pinned, is_deleted, deleted_at, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, NULL, ?12, ?12)",
+                    "INSERT INTO projects (id, name, type, status, description, location, extra_links, tags, notes_html, notes_md, notes_text, is_pinned, is_deleted, deleted_at, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, NULL, ?13, ?13)",
                     params![
                         id,
                         name,
@@ -561,6 +690,7 @@ impl VaultDatabase {
                         serde_json::to_string(&extra_links).unwrap(),
                         serde_json::to_string(&tags).unwrap(),
                         notes_html,
+                        notes_md,
                         notes_text,
                         is_pinned,
                         now
@@ -598,8 +728,23 @@ impl VaultDatabase {
         } else {
             existing.tags
         };
-        let notes_html = input.notes_html.unwrap_or(existing.notes_html);
-        let notes_text = html_to_plain_text(&notes_html);
+        let (notes_md, notes_html) = match (input.notes_md, input.notes_html) {
+            (Some(md), Some(html)) => (md, html),
+            (Some(md), None) => {
+                let html = crate::backup::markdown_to_html(&md);
+                (md, html)
+            }
+            (None, Some(html)) => {
+                let md = crate::backup::html_to_markdown(&html);
+                (md, html)
+            }
+            (None, None) => (existing.notes_md, existing.notes_html),
+        };
+        let notes_text = if !notes_md.is_empty() {
+            markdown_to_plain_text(&notes_md)
+        } else {
+            html_to_plain_text(&notes_html)
+        };
         let is_pinned = if input.is_pinned.unwrap_or(existing.is_pinned) {
             1
         } else {
@@ -611,7 +756,7 @@ impl VaultDatabase {
             guard
                 .conn
                 .execute(
-                    "UPDATE projects SET name = ?1, type = ?2, status = ?3, description = ?4, location = ?5, extra_links = ?6, tags = ?7, notes_html = ?8, notes_text = ?9, is_pinned = ?10, updated_at = ?11 WHERE id = ?12",
+                    "UPDATE projects SET name = ?1, type = ?2, status = ?3, description = ?4, location = ?5, extra_links = ?6, tags = ?7, notes_html = ?8, notes_md = ?9, notes_text = ?10, is_pinned = ?11, updated_at = ?12 WHERE id = ?13",
                     params![
                         name,
                         ptype,
@@ -621,6 +766,7 @@ impl VaultDatabase {
                         serde_json::to_string(&extra_links).unwrap(),
                         serde_json::to_string(&tags).unwrap(),
                         notes_html,
+                        notes_md,
                         notes_text,
                         is_pinned,
                         now,
@@ -776,7 +922,7 @@ impl VaultDatabase {
         let guard = self.state.lock().unwrap();
         let mut stmt = guard
             .conn
-            .prepare("SELECT notes_html FROM projects WHERE notes_html != ''")
+            .prepare("SELECT notes_md || char(10) || notes_html FROM projects WHERE notes_md != '' OR notes_html != ''")
             .map_err(|e| format!("查询项目正文失败: {e}"))?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))
@@ -873,7 +1019,12 @@ impl VaultDatabase {
                 .chars()
                 .count();
             total_words += word_count;
-            total_images += re_img_tag().find_iter(&p.notes_html).count();
+            let image_count = if !p.notes_md.trim().is_empty() {
+                count_images_in_markdown(&p.notes_md)
+            } else {
+                re_img_tag().find_iter(&p.notes_html).count()
+            };
+            total_images += image_count;
 
             if !p.location.trim().is_empty() {
                 total_links += 1;
@@ -910,7 +1061,12 @@ impl VaultDatabase {
                 *tag_map.entry(tag.clone()).or_insert(0) += 1;
             }
 
-            for (text, checked) in extract_tasks_from_html(&p.notes_html) {
+            let tasks = if !p.notes_md.trim().is_empty() {
+                extract_tasks_from_markdown(&p.notes_md)
+            } else {
+                extract_tasks_from_html(&p.notes_html)
+            };
+            for (text, checked) in tasks {
                 if checked {
                     todo_done += 1;
                 } else {
@@ -1047,10 +1203,12 @@ mod tests {
         assert!(list.iter().any(|p| p.id == created.id));
         let found = list.iter().find(|p| p.id == created.id).unwrap();
         assert_eq!(found.notes_html, "");
+        assert_eq!(found.notes_md, "");
         assert_eq!(found.notes_text, "");
 
         let full = db.get_project(&created.id).unwrap().unwrap();
         assert!(full.notes_html.contains("Docker"));
+        assert!(full.notes_md.contains("Docker"));
 
         let mode: String = db
             .state
@@ -1084,5 +1242,65 @@ mod tests {
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[0], ("已完成任务".to_string(), true));
         assert_eq!(tasks[1], ("待处理任务A".to_string(), false));
+
+        let md_sample = r#"
+- 普通列表
+- [x] 已完成任务M
+* [ ] 待处理任务B
+```markdown
+- [ ] 代码块内假待办不应提取
+```
+1. [X] 有序已完成
+![图](vault-asset://media/shot1.png)
+"#;
+        let md_tasks = extract_tasks_from_markdown(md_sample);
+        assert_eq!(md_tasks.len(), 3);
+        assert_eq!(md_tasks[0], ("已完成任务M".to_string(), true));
+        assert_eq!(md_tasks[1], ("待处理任务B".to_string(), false));
+        assert_eq!(md_tasks[2], ("有序已完成".to_string(), true));
+        assert_eq!(count_images_in_markdown(md_sample), 1);
+    }
+
+    #[test]
+    fn test_legacy_db_migration_to_notes_md() {
+        let dir = temp_dir("legacy_mig");
+        let db_path = dir.join("archive.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE projects (
+                  id TEXT PRIMARY KEY,
+                  name TEXT NOT NULL,
+                  type TEXT NOT NULL DEFAULT 'work',
+                  status TEXT NOT NULL DEFAULT 'active',
+                  description TEXT NOT NULL DEFAULT '',
+                  location TEXT NOT NULL DEFAULT '',
+                  extra_links TEXT NOT NULL DEFAULT '[]',
+                  tags TEXT NOT NULL DEFAULT '[]',
+                  notes_html TEXT NOT NULL DEFAULT '',
+                  notes_text TEXT NOT NULL DEFAULT '',
+                  is_pinned INTEGER NOT NULL DEFAULT 0,
+                  is_deleted INTEGER NOT NULL DEFAULT 0,
+                  deleted_at TEXT,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL
+                );
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO meta (key, value) VALUES ('seeded', '1');
+                INSERT INTO projects (id, name, notes_html, notes_text, created_at, updated_at)
+                VALUES ('legacy-1', '旧版档案', '<h2>旧标题</h2><p>包含 <strong>重要</strong> 内容</p>', '旧标题 包含 重要 内容', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                "#,
+            )
+            .unwrap();
+        }
+
+        let db = VaultDatabase::open(&dir).unwrap();
+        let rec = db.get_project("legacy-1").unwrap().unwrap();
+        assert!(rec.notes_md.contains("## 旧标题"));
+        assert!(rec.notes_md.contains("**重要**"));
+        assert!(rec.notes_html.contains("<h2>旧标题</h2>"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

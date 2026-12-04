@@ -19,12 +19,8 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           if (!id.includes('node_modules')) return
-          if (
-            id.includes('@tiptap') ||
-            id.includes('prosemirror') ||
-            id.includes('@lezer')
-          ) {
-            return 'vendor-tiptap'
+          if (id.includes('marked') || id.includes('dompurify')) {
+            return 'vendor-markdown'
           }
           if (id.includes('lucide-vue-next')) {
             return 'vendor-icons'

@@ -236,7 +236,7 @@ async function createProject(): Promise<void> {
 }
 
 async function onProjectSaved(updated: ProjectRecord): Promise<void> {
-  const lightItem: ProjectRecord = { ...updated, notesHtml: '', notesText: '' }
+  const lightItem: ProjectRecord = { ...updated, notesHtml: '', notesMd: '', notesText: '' }
   const idx = projects.value.findIndex((p) => p.id === updated.id)
   if (idx >= 0) {
     const next = projects.value.slice()

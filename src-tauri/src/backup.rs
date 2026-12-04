@@ -2,6 +2,7 @@ use crate::assets::{mime_from_path, resolve_vault_asset_file_path};
 use crate::db::VaultDatabase;
 use crate::models::ProjectRecord;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use pulldown_cmark::{html as md_html, Options as MdOptions, Parser as MdParser};
 use regex::Regex;
 use rusqlite::Connection;
 use std::collections::HashMap;
@@ -263,20 +264,43 @@ pub fn html_to_markdown(html: &str) -> String {
         })
         .to_string();
 
+    let re_table = Regex::new(r"(?is)<table[^>]*>(.*?)</table>").unwrap();
     let re_tr = Regex::new(r"(?is)<tr[^>]*>(.*?)</tr>").unwrap();
     let re_cell = Regex::new(r"(?is)<(?:th|td)[^>]*>(.*?)</(?:th|td)>").unwrap();
-    md = re_tr
-        .replace_all(&md, |caps: &regex::Captures| {
-            let row_inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let mut cells = Vec::new();
-            for cell_caps in re_cell.captures_iter(row_inner) {
-                let c = cell_caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                cells.push(re_tags.replace_all(c, "").trim().to_string());
+    let re_ws = Regex::new(r"\s+").unwrap();
+    md = re_table
+        .replace_all(&md, |t_caps: &regex::Captures| {
+            let table_inner = t_caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let mut rows_out: Vec<String> = Vec::new();
+            let mut col_count = 0usize;
+            for r_caps in re_tr.captures_iter(table_inner) {
+                let row_inner = r_caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let mut cells = Vec::new();
+                for cell_caps in re_cell.captures_iter(row_inner) {
+                    let c = cell_caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                    let plain = html_decode(&re_tags.replace_all(c, ""));
+                    let single_line = re_ws.replace_all(&plain, " ").trim().replace('|', "\\|");
+                    cells.push(single_line);
+                }
+                if cells.is_empty() {
+                    continue;
+                }
+                if rows_out.is_empty() {
+                    col_count = cells.len();
+                    rows_out.push(format!("| {} |", cells.join(" | ")));
+                    let sep = vec!["---"; col_count].join(" | ");
+                    rows_out.push(format!("| {sep} |"));
+                } else {
+                    while cells.len() < col_count {
+                        cells.push(String::new());
+                    }
+                    rows_out.push(format!("| {} |", cells.join(" | ")));
+                }
             }
-            if cells.is_empty() {
+            if rows_out.is_empty() {
                 String::new()
             } else {
-                format!("| {} |\n", cells.join(" | "))
+                format!("\n{}\n\n", rows_out.join("\n"))
             }
         })
         .to_string();
@@ -290,6 +314,21 @@ pub fn html_to_markdown(html: &str) -> String {
     md = html_decode(&md);
     let re_multi_nl = Regex::new(r"\n{3,}").unwrap();
     re_multi_nl.replace_all(&md, "\n\n").trim().to_string()
+}
+
+pub fn markdown_to_html(md: &str) -> String {
+    if md.trim().is_empty() {
+        return String::new();
+    }
+    let mut opts = MdOptions::empty();
+    opts.insert(MdOptions::ENABLE_TABLES);
+    opts.insert(MdOptions::ENABLE_TASKLISTS);
+    opts.insert(MdOptions::ENABLE_STRIKETHROUGH);
+
+    let parser = MdParser::new_ext(md, opts);
+    let mut html_out = String::new();
+    md_html::push_html(&mut html_out, parser);
+    html_out
 }
 
 pub fn build_project_markdown(project: &ProjectRecord) -> String {
@@ -353,7 +392,11 @@ pub fn build_project_markdown(project: &ProjectRecord) -> String {
         }
     }
 
-    let body_md = html_to_markdown(&project.notes_html);
+    let body_md = if !project.notes_md.trim().is_empty() {
+        project.notes_md.trim().to_string()
+    } else {
+        html_to_markdown(&project.notes_html)
+    };
     lines.push(String::new());
     lines.push("## 其他说明".to_string());
     lines.push(String::new());
@@ -512,12 +555,18 @@ fn build_project_html_inner(project: &ProjectRecord, data_dir: Option<&Path>) ->
         format!("<h2>项目描述</h2><p>{}</p>", escape_html(&project.description))
     };
 
-    let notes_section = if project.notes_html.is_empty() {
-        r#"<p class="muted">（暂无补充说明）</p>"#.to_string()
-    } else if let Some(dir) = data_dir {
-        inline_vault_images_as_data_uri(&project.notes_html, dir)
+    let raw_notes_html = if !project.notes_md.trim().is_empty() {
+        markdown_to_html(&project.notes_md)
     } else {
         project.notes_html.clone()
+    };
+
+    let notes_section = if raw_notes_html.trim().is_empty() {
+        r#"<p class="muted">（暂无补充说明）</p>"#.to_string()
+    } else if let Some(dir) = data_dir {
+        inline_vault_images_as_data_uri(&raw_notes_html, dir)
+    } else {
+        raw_notes_html
     };
 
     let type_label = if project.project_type == "personal" {
@@ -636,6 +685,7 @@ mod tests {
             location: String::new(),
             extra_links: Vec::new(),
             tags: Vec::new(),
+            notes_md: "![截图](vault-asset://media/pic.png)\n\n| 列1 | 列2 |\n| --- | --- |\n| 值1 | 值2 |".to_string(),
             notes_html: r#"<p><img src="vault-asset://media/pic.png" alt="截图"></p>"#.to_string(),
             notes_text: String::new(),
             is_pinned: false,
@@ -647,6 +697,7 @@ mod tests {
 
         let html = build_project_html_with_assets(&rec, &data_dir);
         assert!(html.contains("data:image/png;base64,"));
+        assert!(html.contains("<table>"));
         assert!(!html.contains("vault-asset://media/pic.png"));
 
         let md_path = out_dir.join("测试文档.md");
@@ -656,12 +707,18 @@ mod tests {
         assert!(out_dir.join("测试文档.assets").join("pic.png").exists());
 
         let no_img_rec = ProjectRecord {
+            notes_md: "纯文本".to_string(),
             notes_html: "<p>纯文本</p>".to_string(),
             ..rec
         };
         let md_plain = out_dir.join("纯文本.md");
         export_project_markdown_to_path(&no_img_rec, &data_dir, &md_plain).unwrap();
         assert!(!out_dir.join("纯文本.assets").exists());
+
+        let migrated_table = html_to_markdown("<table><tbody><tr><th><p>环境</p></th><th><p>端口</p></th></tr><tr><td><p>测试</p></td><td><p>8080</p></td></tr></tbody></table>");
+        assert!(migrated_table.contains("| 环境 | 端口 |"));
+        assert!(migrated_table.contains("| --- | --- |"));
+        assert!(migrated_table.contains("| 测试 | 8080 |"));
 
         let _ = fs::remove_dir_all(&base);
     }

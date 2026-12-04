@@ -32,10 +32,11 @@ function toStorageAssetUrls(html: string): string {
 }
 
 function adaptProjectForView(project: ProjectRecord): ProjectRecord {
-  if (!isWindowsWebView || !project.notesHtml) return project
+  if (!isWindowsWebView) return project
   return {
     ...project,
-    notesHtml: toDisplayAssetUrls(project.notesHtml)
+    notesHtml: project.notesHtml ? toDisplayAssetUrls(project.notesHtml) : project.notesHtml,
+    notesMd: project.notesMd ? toDisplayAssetUrls(project.notesMd) : project.notesMd
   }
 }
 
@@ -75,18 +76,23 @@ export function installTauriVaultApi(): void {
     },
 
     createProject: async (input?: ProjectCreateInput) => {
-      const normalized = input?.notesHtml
-        ? { ...input, notesHtml: toStorageAssetUrls(input.notesHtml) }
+      const normalized = input
+        ? {
+            ...input,
+            notesHtml: input.notesHtml !== undefined ? toStorageAssetUrls(input.notesHtml) : undefined,
+            notesMd: input.notesMd !== undefined ? toStorageAssetUrls(input.notesMd) : undefined
+          }
         : input
       const rec = await invoke<ProjectRecord>('projects_create', { input: normalized })
       return adaptProjectForView(rec)
     },
 
     updateProject: async (id: string, input: ProjectUpdateInput) => {
-      const normalized =
-        input.notesHtml !== undefined
-          ? { ...input, notesHtml: toStorageAssetUrls(input.notesHtml) }
-          : input
+      const normalized: ProjectUpdateInput = {
+        ...input,
+        ...(input.notesHtml !== undefined ? { notesHtml: toStorageAssetUrls(input.notesHtml) } : {}),
+        ...(input.notesMd !== undefined ? { notesMd: toStorageAssetUrls(input.notesMd) } : {})
+      }
       const rec = await invoke<ProjectRecord>('projects_update', { id, input: normalized })
       return adaptProjectForView(rec)
     },
@@ -139,15 +145,15 @@ export function installTauriVaultApi(): void {
       const res = await invoke<Awaited<ReturnType<VaultApi['optimizeRichText']>>>('ai_optimize', {
         input: {
           ...input,
-          contentHtml: toStorageAssetUrls(input.contentHtml)
+          contentMd: toStorageAssetUrls(input.contentMd)
         }
       })
-      if (res.ok && res.data?.html) {
+      if (res.ok && res.data?.markdown) {
         return {
           ...res,
           data: {
             ...res.data,
-            html: toDisplayAssetUrls(res.data.html)
+            markdown: toDisplayAssetUrls(res.data.markdown)
           }
         }
       }

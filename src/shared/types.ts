@@ -21,6 +21,7 @@ export interface ProjectRecord {
   extraLinks: ExtraLink[]
   tags: string[]
   notesHtml: string
+  notesMd: string
   notesText: string
   isPinned: boolean
   isDeleted: boolean
@@ -38,6 +39,7 @@ export interface ProjectCreateInput {
   extraLinks?: ExtraLink[]
   tags?: string[]
   notesHtml?: string
+  notesMd?: string
   isPinned?: boolean
 }
 
@@ -50,6 +52,7 @@ export interface ProjectUpdateInput {
   extraLinks?: ExtraLink[]
   tags?: string[]
   notesHtml?: string
+  notesMd?: string
   isPinned?: boolean
 }
 
@@ -98,7 +101,7 @@ export interface AiOptimizeInput {
   requestId: string
   mode: AiOptimizeMode
   scope: 'selection' | 'document'
-  contentHtml: string
+  contentMd: string
   customInstruction?: string
   projectContext?: AiProjectContext
   fastMode?: boolean
@@ -112,7 +115,7 @@ export interface AiStreamProgress {
 }
 
 export interface AiOptimizeResult {
-  html: string
+  markdown: string
   model: string
   protectedSecretCount?: number
   usage?: {

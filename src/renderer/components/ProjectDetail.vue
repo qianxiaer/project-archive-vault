@@ -30,7 +30,7 @@ import type {
   ProjectType,
   ProjectUpdateInput
 } from '../../shared/types'
-const RichTextEditor = defineAsyncComponent(() => import('./RichTextEditor.vue'))
+const MarkdownEditor = defineAsyncComponent(() => import('./MarkdownEditor.vue'))
 
 const props = defineProps<{
   project: ProjectRecord | null
@@ -58,7 +58,7 @@ interface DraftState {
   location: string
   extraLinks: ExtraLink[]
   tags: string[]
-  notesHtml: string
+  notesMd: string
 }
 
 const draft = reactive<DraftState>({
@@ -69,7 +69,7 @@ const draft = reactive<DraftState>({
   location: '',
   extraLinks: [],
   tags: [],
-  notesHtml: ''
+  notesMd: ''
 })
 
 const saveState = ref<'saved' | 'dirty' | 'saving'>('saved')
@@ -101,7 +101,7 @@ function loadProjectIntoDraft(record: ProjectRecord | null): void {
     draft.location = ''
     draft.extraLinks = []
     draft.tags = []
-    draft.notesHtml = ''
+    draft.notesMd = ''
     pathCheck.value = { kind: 'empty', exists: false }
   } else {
     loadedId.value = record.id
@@ -112,7 +112,7 @@ function loadProjectIntoDraft(record: ProjectRecord | null): void {
     draft.location = record.location
     draft.extraLinks = cloneLinks(record.extraLinks)
     draft.tags = [...record.tags]
-    draft.notesHtml = record.notesHtml
+    draft.notesMd = record.notesMd
     void runPathCheck(record.location)
   }
   saveState.value = 'saved'
@@ -150,7 +150,7 @@ watch(
     draft.location,
     JSON.stringify(draft.extraLinks),
     JSON.stringify(draft.tags),
-    draft.notesHtml
+    draft.notesMd
   ],
   () => {
     if (suppressWatch || !loadedId.value || props.project?.isDeleted) return
@@ -181,7 +181,7 @@ function buildPayload(): ProjectUpdateInput {
     location: draft.location,
     extraLinks: cloneLinks(draft.extraLinks),
     tags: [...draft.tags],
-    notesHtml: draft.notesHtml
+    notesMd: draft.notesMd
   }
 }
 
@@ -276,7 +276,13 @@ const suggestedTags = computed(() =>
 )
 
 const plainCharCount = computed(() => {
-  const stripped = (draft.notesHtml || '').replace(/<[^>]+>/g, '').replace(/\s+/g, '')
+  const stripped = (draft.notesMd || '')
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/```[\s\S]*?```/g, (m) => m.replace(/```[^\n]*\n?|```/g, ''))
+    .replace(/<[^>]+>/g, '')
+    .replace(/[#>*`~\-=|[\]]/g, '')
+    .replace(/\s+/g, '')
   return stripped.length
 })
 
@@ -730,17 +736,18 @@ function formatFullTime(iso: string): string {
           </template>
         </div>
 
-        <!-- 富文本其他说明 -->
+        <!-- Markdown 其他说明 -->
         <div class="flex flex-col flex-1 min-h-[420px]">
           <div class="flex items-center justify-between mb-2 px-0.5">
             <span class="text-xs font-semibold text-slate-600 dark:text-slate-300">
-              其他说明（富文本，支持表格、待办、代码块与粘贴截图）
+              其他说明（Markdown，支持分栏预览、表格、待办、代码块与粘贴截图）
             </span>
             <span class="text-[11px] text-slate-400">正文约 {{ plainCharCount }} 字</span>
           </div>
 
-          <RichTextEditor
-            v-model="draft.notesHtml"
+          <MarkdownEditor
+            v-model="draft.notesMd"
+            :doc-id="loadedId"
             :editable="!project.isDeleted"
             :project-context="aiProjectContext"
             :has-ai-key="hasAiKey"

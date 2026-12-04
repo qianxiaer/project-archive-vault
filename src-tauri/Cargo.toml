@@ -1,7 +1,7 @@
 [package]
 name = "project-archive-vault"
-version = "2.5.0"
-description = "项目档案库 - 本地桌面项目档案与富文本说明管理工具"
+version = "2.6.0"
+description = "项目档案库 - 本地桌面项目档案与 Markdown 说明管理工具"
 authors = ["csh"]
 edition = "2021"
 
@@ -23,6 +23,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["clock"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
+pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
 base64 = "0.22"
 sha2 = "0.10"
 hex = "0.4"

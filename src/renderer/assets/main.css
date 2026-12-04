@@ -43,101 +43,102 @@
   background: rgba(100, 116, 139, 0.45);
 }
 
-/* Tiptap / ProseMirror 富文本编辑器专属样式 */
-.vault-editor .ProseMirror {
-  outline: none;
-  min-height: 360px;
-  padding: 1.25rem 1.5rem 3rem;
-  line-height: 1.75;
-  color: #1e293b;
+/* Markdown 实时预览区与源码区专属样式 */
+.vault-md-source {
+  font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace;
+  font-size: 0.9rem;
+  line-height: 1.72;
+  tab-size: 2;
 }
 
-.dark .vault-editor .ProseMirror {
+.vault-md-preview {
+  outline: none;
+  padding: 1.15rem 1.4rem 3rem;
+  line-height: 1.75;
+  color: #1e293b;
+  word-break: break-word;
+}
+
+.dark .vault-md-preview {
   color: #e2e8f0;
 }
 
-.vault-editor .ProseMirror p.is-editor-empty:first-child::before {
-  content: attr(data-placeholder);
-  float: left;
-  color: #94a3b8;
-  pointer-events: none;
-  height: 0;
-}
-
-.vault-editor .ProseMirror h1 {
-  font-size: 1.65rem;
+.vault-md-preview h1 {
+  font-size: 1.6rem;
   font-weight: 700;
-  margin-top: 1.4rem;
+  margin-top: 1.35rem;
   margin-bottom: 0.65rem;
   line-height: 1.3;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid #e2e8f0;
 }
 
-.vault-editor .ProseMirror h2 {
-  font-size: 1.32rem;
+.dark .vault-md-preview h1 {
+  border-bottom-color: #334155;
+}
+
+.vault-md-preview h2 {
+  font-size: 1.3rem;
   font-weight: 700;
-  margin-top: 1.25rem;
+  margin-top: 1.2rem;
   margin-bottom: 0.5rem;
   line-height: 1.35;
 }
 
-.vault-editor .ProseMirror h3 {
-  font-size: 1.1rem;
+.vault-md-preview h3 {
+  font-size: 1.08rem;
   font-weight: 600;
-  margin-top: 1rem;
+  margin-top: 0.95rem;
   margin-bottom: 0.4rem;
 }
 
-.vault-editor .ProseMirror p {
+.vault-md-preview p {
   margin: 0.5rem 0;
 }
 
-.vault-editor .ProseMirror ul {
+.vault-md-preview ul {
   list-style-type: disc;
   padding-left: 1.4rem;
   margin: 0.5rem 0;
 }
 
-.vault-editor .ProseMirror ol {
+.vault-md-preview ol {
   list-style-type: decimal;
   padding-left: 1.4rem;
   margin: 0.5rem 0;
 }
 
-.vault-editor .ProseMirror ul[data-type='taskList'] {
-  list-style: none;
-  padding-left: 0.2rem;
+.vault-md-preview li {
+  margin: 0.25rem 0;
 }
 
-.vault-editor .ProseMirror ul[data-type='taskList'] li {
+.vault-md-preview li.md-task-item {
+  list-style: none;
+  margin-left: -1.15rem;
   display: flex;
   align-items: flex-start;
   gap: 0.5rem;
-  margin: 0.35rem 0;
 }
 
-.vault-editor .ProseMirror ul[data-type='taskList'] li > label {
-  flex: 0 0 auto;
-  margin-top: 0.3rem;
-  user-select: none;
-}
-
-.vault-editor .ProseMirror ul[data-type='taskList'] li > label input[type='checkbox'] {
+.vault-md-preview li.md-task-item input[type='checkbox'] {
   width: 15px;
   height: 15px;
+  margin-top: 0.32rem;
   accent-color: #4f46e5;
   cursor: pointer;
+  flex-shrink: 0;
 }
 
-.vault-editor .ProseMirror ul[data-type='taskList'] li > div {
-  flex: 1 1 auto;
-}
-
-.vault-editor .ProseMirror ul[data-type='taskList'] li[data-checked='true'] > div {
-  text-decoration: line-through;
+.vault-md-preview li.md-task-done > span,
+.vault-md-preview li.md-task-done {
   color: #94a3b8;
 }
 
-.vault-editor .ProseMirror blockquote {
+.vault-md-preview li.md-task-done {
+  text-decoration: line-through;
+}
+
+.vault-md-preview blockquote {
   border-left: 3px solid #6366f1;
   background: rgba(99, 102, 241, 0.06);
   padding: 0.5rem 1rem;
@@ -146,12 +147,12 @@
   color: #475569;
 }
 
-.dark .vault-editor .ProseMirror blockquote {
+.dark .vault-md-preview blockquote {
   background: rgba(99, 102, 241, 0.14);
   color: #cbd5e1;
 }
 
-.vault-editor .ProseMirror code {
+.vault-md-preview code {
   background: #f1f5f9;
   color: #db2777;
   padding: 0.12rem 0.38rem;
@@ -160,12 +161,12 @@
   font-family: 'Cascadia Code', Consolas, monospace;
 }
 
-.dark .vault-editor .ProseMirror code {
+.dark .vault-md-preview code {
   background: #1e293b;
   color: #f472b6;
 }
 
-.vault-editor .ProseMirror pre {
+.vault-md-preview pre {
   background: #0f172a;
   color: #e2e8f0;
   padding: 0.9rem 1.1rem;
@@ -176,95 +177,83 @@
   line-height: 1.55;
 }
 
-.vault-editor .ProseMirror pre code {
+.vault-md-preview pre code {
   background: transparent;
   color: inherit;
   padding: 0;
   font-size: inherit;
 }
 
-.vault-editor .ProseMirror mark {
+.vault-md-preview mark {
   background: #fef08a;
   color: #1e293b;
   padding: 0.05rem 0.25rem;
   border-radius: 0.25rem;
 }
 
-.dark .vault-editor .ProseMirror mark {
+.dark .vault-md-preview mark {
   background: rgba(250, 204, 21, 0.35);
   color: #fef9c3;
 }
 
-.vault-editor .ProseMirror a {
+.vault-md-preview a {
   color: #4f46e5;
   text-decoration: underline;
   text-underline-offset: 2px;
   cursor: pointer;
 }
 
-.dark .vault-editor .ProseMirror a {
+.dark .vault-md-preview a {
   color: #818cf8;
 }
 
-.vault-editor .ProseMirror img {
+.vault-md-preview img {
   max-width: 100%;
   height: auto;
   border-radius: 0.6rem;
   margin: 0.75rem 0;
   border: 1px solid rgba(148, 163, 184, 0.25);
   box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+  cursor: zoom-in;
 }
 
-.vault-editor .ProseMirror img.ProseMirror-selectednode {
-  outline: 2px solid #6366f1;
-}
-
-.vault-editor .ProseMirror hr {
+.vault-md-preview hr {
   border: none;
   border-top: 1px solid #e2e8f0;
   margin: 1.25rem 0;
 }
 
-.dark .vault-editor .ProseMirror hr {
+.dark .vault-md-preview hr {
   border-top-color: #334155;
 }
 
-.vault-editor .ProseMirror table {
+.vault-md-preview table {
   border-collapse: collapse;
   width: 100%;
   margin: 0.85rem 0;
-  table-layout: fixed;
   overflow: hidden;
   border-radius: 0.4rem;
 }
 
-.vault-editor .ProseMirror th,
-.vault-editor .ProseMirror td {
+.vault-md-preview th,
+.vault-md-preview td {
   border: 1px solid #cbd5e1;
   padding: 0.5rem 0.75rem;
   vertical-align: top;
   min-width: 70px;
-  position: relative;
 }
 
-.dark .vault-editor .ProseMirror th,
-.dark .vault-editor .ProseMirror td {
+.dark .vault-md-preview th,
+.dark .vault-md-preview td {
   border-color: #334155;
 }
 
-.vault-editor .ProseMirror th {
+.vault-md-preview th {
   background: #f1f5f9;
   font-weight: 600;
+  text-align: left;
 }
 
-.dark .vault-editor .ProseMirror th {
+.dark .vault-md-preview th {
   background: #1e293b;
-}
-
-.vault-editor .ProseMirror .selectedCell:after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  background: rgba(99, 102, 241, 0.14);
-  pointer-events: none;
 }

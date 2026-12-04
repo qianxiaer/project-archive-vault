@@ -106,8 +106,10 @@ pub fn resolve_vault_asset_file_path(data_dir: &Path, raw_url: &str) -> Option<P
 fn re_vault_media_ref() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)(?:vault-asset://media|https?://vault-asset\.localhost/media)/([^\s"'<>?#]+)"#)
-            .unwrap()
+        Regex::new(
+            r#"(?i)(?:vault-asset://media|https?://vault-asset\.localhost/media)/([^\s"'<>?#\)]+)"#,
+        )
+        .unwrap()
     })
 }
 
@@ -219,15 +221,17 @@ mod tests {
 
         fs::write(att_dir.join("used_active.png"), vec![1u8; 120]).unwrap();
         fs::write(att_dir.join("used_trash.jpg"), vec![2u8; 80]).unwrap();
+        fs::write(att_dir.join("used_md.webp"), vec![4u8; 64]).unwrap();
         fs::write(att_dir.join("orphan_1.png"), vec![3u8; 256]).unwrap();
 
         let notes = vec![
             r#"<p><img src="vault-asset://media/used_active.png"></p>"#.to_string(),
             r#"<p><img src="http://vault-asset.localhost/media/used_trash.jpg"></p>"#.to_string(),
+            "![架构图](vault-asset://media/used_md.webp)".to_string(),
         ];
 
         let scan = scan_orphan_attachments(&base, &notes).unwrap();
-        assert_eq!(scan.total_files, 3);
+        assert_eq!(scan.total_files, 4);
         assert_eq!(scan.orphan_count, 1);
         assert_eq!(scan.orphan_bytes, 256);
         assert_eq!(scan.files, vec!["orphan_1.png".to_string()]);
@@ -237,6 +241,7 @@ mod tests {
         assert_eq!(cleaned.freed_bytes, 256);
         assert!(att_dir.join("used_active.png").exists());
         assert!(att_dir.join("used_trash.jpg").exists());
+        assert!(att_dir.join("used_md.webp").exists());
         assert!(!att_dir.join("orphan_1.png").exists());
 
         let _ = fs::remove_dir_all(&base);

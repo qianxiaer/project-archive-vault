@@ -440,7 +440,7 @@ function handleImportBackup(): void {
           <div class="flex items-center justify-between">
             <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
               <Sparkles class="w-3.5 h-3.5 text-indigo-500" />
-              <span>MiniMax AI 配置（富文本优化）</span>
+              <span>MiniMax AI 配置（Markdown 优化）</span>
             </h3>
             <span
               v-if="settings?.ai?.hasApiKey"

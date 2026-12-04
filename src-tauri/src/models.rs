@@ -22,6 +22,7 @@ pub struct ProjectRecord {
     pub location: String,
     pub extra_links: Vec<ExtraLink>,
     pub tags: Vec<String>,
+    pub notes_md: String,
     pub notes_html: String,
     pub notes_text: String,
     pub is_pinned: bool,
@@ -42,6 +43,7 @@ pub struct ProjectCreateInput {
     pub location: Option<String>,
     pub extra_links: Option<Vec<ExtraLink>>,
     pub tags: Option<Vec<String>>,
+    pub notes_md: Option<String>,
     pub notes_html: Option<String>,
     pub is_pinned: Option<bool>,
 }
@@ -57,6 +59,7 @@ pub struct ProjectUpdateInput {
     pub location: Option<String>,
     pub extra_links: Option<Vec<ExtraLink>>,
     pub tags: Option<Vec<String>>,
+    pub notes_md: Option<String>,
     pub notes_html: Option<String>,
     pub is_pinned: Option<bool>,
 }
@@ -124,7 +127,8 @@ pub struct AiOptimizeInput {
     pub request_id: String,
     pub mode: String,
     pub scope: String,
-    pub content_html: String,
+    #[serde(alias = "contentHtml")]
+    pub content_md: String,
     pub custom_instruction: Option<String>,
     pub project_context: Option<AiProjectContext>,
     pub fast_mode: Option<bool>,
@@ -150,7 +154,7 @@ pub struct AiUsage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiOptimizeResult {
-    pub html: String,
+    pub markdown: String,
     pub model: String,
     pub protected_secret_count: Option<usize>,
     pub usage: Option<AiUsage>,

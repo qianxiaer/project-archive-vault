@@ -1,5 +1,21 @@
 # 更新日志
 
+## v2.6.0
+
+### 主要更新
+
+- **全面升级为轻量级三模式 Markdown 编辑器（分栏预览 / 纯源码 / 纯阅读）**：
+  - 移除重型 Tiptap 富文本套件，全新实现基于 `marked` + `DOMPurify` + `pulldown-cmark` 的轻量化 Markdown 编辑器（`MarkdownEditor.vue`），支持「分栏实时预览（同步滚动）」「纯源码专注编写」「纯阅读视图」一键切换。
+  - 保留并强化全部生产力体验：工具栏快捷插入、Tab 缩进与列表/待办回车自动续行、预览区直接勾选 `- [ ]` 待办任务双向同步回源码、`==高亮重点==`、GFM 表格、`Ctrl+V` / 拖拽粘贴本地截图与双击图片全屏灯箱放大、可折叠 H1–H3 大纲目录以及 MiniMax AI 流式 Markdown 优化与本地凭据脱敏保护。
+- **后端数据库与历史档案无损自动迁移**：
+  - 数据库 `projects` 表新增 `notes_md` 字段，升级首次启动时自动将历史存量 `notes_html`（含 Tiptap 表格、任务清单、代码块与截图）无损转换为标准 Markdown 回填并保留原始 `notes_html` 兼容字段，旧版档案零丢失直接编辑。
+
+### 安装说明
+
+- **版本壳体升级提醒（`minShellVersion: 2.6.0`）**：本次更新包含 SQLite 表结构升级、原生 `pulldown-cmark` 解析及 AI 接口数据结构变更，客户端将自动引导下载完整安装包完成升级；升级后无需手动迁移数据，原有全部项目与附件截图将自动无损转为 Markdown。
+- **Windows**：下载并运行 `ProjectArchiveVault-Setup-2.6.0-x64.exe`（仅数 MB）。
+- **macOS**：Apple Silicon 芯片下载 `ProjectArchiveVault-2.6.0-arm64.dmg`，Intel 芯片下载 `ProjectArchiveVault-2.6.0-x64.dmg`；拖入「应用程序」后如遇系统拦截，在终端执行 `xattr -cr /Applications/项目档案库.app` 即可打开。
+
 ## v2.5.0
 
 ### 主要更新
