@@ -18,8 +18,6 @@ use crate::models::{
 };
 use crate::updater::AppUpdaterService;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -27,22 +25,17 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
-pub struct HotDirServer {
-    pub port: u16,
-    pub root: Arc<RwLock<PathBuf>>,
-}
-
 pub struct AppState {
     pub config: Arc<ConfigService>,
     pub db: Arc<VaultDatabase>,
     pub ai: Arc<AiService>,
     pub updater: Arc<AppUpdaterService>,
-    pub hot_server: Mutex<Option<HotDirServer>>,
+    pub hot_root: RwLock<Option<PathBuf>>,
     pub closing_confirmed: AtomicBool,
     pub last_normal_size: Mutex<(f64, f64)>,
 }
 
-fn static_mime(path: &Path) -> &'static str {
+pub fn static_mime(path: &Path) -> &'static str {
     match path
         .extension()
         .and_then(|e| e.to_str())
@@ -63,105 +56,58 @@ fn static_mime(path: &Path) -> &'static str {
     }
 }
 
-fn spawn_hot_dir_server(canon_root: PathBuf) -> Result<HotDirServer, String> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("绑定本地热更端口失败: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("获取热更端口失败: {e}"))?
-        .port();
-    let shared_root = Arc::new(RwLock::new(canon_root));
-    let root_for_accept = Arc::clone(&shared_root);
-
-    std::thread::spawn(move || {
-        for stream_res in listener.incoming() {
-            let Ok(mut stream) = stream_res else {
-                break;
-            };
-            let root_ref = Arc::clone(&root_for_accept);
-            std::thread::spawn(move || {
-                let root = root_ref.read().unwrap().clone();
-                let mut buf = [0u8; 4096];
-                let Ok(n) = stream.read(&mut buf) else {
-                    return;
-                };
-                let req_str = String::from_utf8_lossy(&buf[..n]);
-                let raw_path = req_str
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let clean_rel = raw_path
-                    .split('?')
-                    .next()
-                    .unwrap_or("/")
-                    .trim_start_matches('/');
-                let rel = if clean_rel.is_empty() {
-                    "index.html"
-                } else {
-                    clean_rel
-                };
-
-                let target = if rel.contains("..") {
-                    root.join("index.html")
-                } else {
-                    let candidate = root.join(rel);
-                    if candidate.exists() && candidate.is_file() {
-                        candidate
-                    } else {
-                        root.join("index.html")
-                    }
-                };
-
-                let Ok(canon_target) = fs::canonicalize(&target) else {
-                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-                    return;
-                };
-                if !canon_target.starts_with(&root) {
-                    let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
-                    return;
-                }
-
-                match fs::read(&canon_target) {
-                    Ok(body) => {
-                        let mime = static_mime(&canon_target);
-                        let header = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = stream.write_all(header.as_bytes());
-                        let _ = stream.write_all(&body);
-                    }
-                    Err(_) => {
-                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-                    }
-                }
-            });
-        }
-    });
-
-    Ok(HotDirServer {
-        port,
-        root: shared_root,
-    })
+pub fn hot_protocol_url(version: &str) -> String {
+    let v = version.trim();
+    if cfg!(target_os = "windows") {
+        format!("http://vault-hot.localhost/index.html?v={v}")
+    } else {
+        format!("vault-hot://localhost/index.html?v={v}")
+    }
 }
 
-/// 复用单端口静态服务：首次热更启动监听，同进程再次热更仅原子切换根目录
-pub fn ensure_hot_dir_server(
-    slot: &Mutex<Option<HotDirServer>>,
-    root_dir: PathBuf,
-) -> Result<u16, String> {
-    let canon_root =
-        fs::canonicalize(&root_dir).map_err(|e| format!("解析热更目录失败: {e}"))?;
-    let mut guard = slot.lock().unwrap();
-    if let Some(srv) = guard.as_ref() {
-        *srv.root.write().unwrap() = canon_root;
-        return Ok(srv.port);
+fn hot_webview_url(version: &str) -> WebviewUrl {
+    let url = hot_protocol_url(version).parse().unwrap();
+    if cfg!(target_os = "windows") {
+        WebviewUrl::External(url)
+    } else {
+        WebviewUrl::CustomProtocol(url)
     }
-    let srv = spawn_hot_dir_server(canon_root)?;
-    let port = srv.port;
-    *guard = Some(srv);
-    Ok(port)
+}
+
+pub fn resolve_hot_protocol_file(root: &Path, req_path: &str) -> Option<PathBuf> {
+    let clean_rel = req_path
+        .split('?')
+        .next()
+        .unwrap_or("/")
+        .trim_start_matches('/');
+    if clean_rel.contains("..") || clean_rel.contains('\\') || clean_rel.contains(':') {
+        return None;
+    }
+
+    let rel = if clean_rel.is_empty() {
+        "index.html"
+    } else {
+        clean_rel
+    };
+
+    let canon_root = fs::canonicalize(root).ok()?;
+    let candidate = canon_root.join(rel);
+    if candidate.exists() && candidate.is_file() {
+        let canon_target = fs::canonicalize(&candidate).ok()?;
+        if canon_target.starts_with(&canon_root) {
+            return Some(canon_target);
+        }
+        return None;
+    }
+
+    if !rel.contains('.') {
+        let fallback = fs::canonicalize(canon_root.join("index.html")).ok()?;
+        if fallback.starts_with(&canon_root) && fallback.is_file() {
+            return Some(fallback);
+        }
+    }
+
+    None
 }
 
 fn sanitize_file_name(name: &str) -> String {
@@ -600,7 +546,8 @@ async fn updater_download(
             .unwrap_or(false);
         if should_switch_hot {
             if let Some(hot_dir) = state.updater.get_active_renderer_dir() {
-                if let Ok(port) = ensure_hot_dir_server(&state.hot_server, hot_dir) {
+                if let Ok(canon_dir) = fs::canonicalize(&hot_dir) {
+                    *state.hot_root.write().unwrap() = Some(canon_dir);
                     let ver = res
                         .data
                         .as_ref()
@@ -608,9 +555,7 @@ async fn updater_download(
                         .unwrap_or("hot");
                     state.updater.arm_boot_guard(app.clone());
                     if let Some(win) = app.get_webview_window("main") {
-                        if let Ok(url) =
-                            format!("http://127.0.0.1:{port}/index.html?v={ver}").parse()
-                        {
+                        if let Ok(url) = hot_protocol_url(ver).parse() {
                             let _ = win.navigate(url);
                         }
                     }
@@ -757,6 +702,31 @@ pub fn run() {
                 .body(b"Not Found".to_vec())
                 .unwrap()
         })
+        .register_uri_scheme_protocol("vault-hot", |ctx, request| {
+            let app = ctx.app_handle();
+            let state = app.state::<AppState>();
+            let root_opt = state.hot_root.read().unwrap().clone();
+
+            if let Some(root) = root_opt {
+                if let Some(file_path) = resolve_hot_protocol_file(&root, request.uri().path()) {
+                    if let Ok(bytes) = fs::read(&file_path) {
+                        let mime = static_mime(&file_path);
+                        return tauri::http::Response::builder()
+                            .status(200)
+                            .header("Content-Type", mime)
+                            .header("Cache-Control", "no-store")
+                            .header("Access-Control-Allow-Origin", "*")
+                            .body(bytes)
+                            .unwrap();
+                    }
+                }
+            }
+
+            tauri::http::Response::builder()
+                .status(404)
+                .body(b"Not Found".to_vec())
+                .unwrap()
+        })
         .setup(|app| {
             let app_data_dir = app
                 .path()
@@ -774,15 +744,14 @@ pub fn run() {
             ));
 
             let win_cfg = config.get_window_state();
-            let hot_server_slot: Mutex<Option<HotDirServer>> = Mutex::new(None);
+            let mut initial_hot_root: Option<PathBuf> = None;
             let mut has_hot_boot = false;
             let initial_url = if !cfg!(debug_assertions) {
                 if let Some(hot_dir) = updater.get_active_renderer_dir() {
-                    if let Ok(port) = ensure_hot_dir_server(&hot_server_slot, hot_dir) {
+                    if let Ok(canon_dir) = fs::canonicalize(&hot_dir) {
+                        initial_hot_root = Some(canon_dir);
                         has_hot_boot = true;
-                        WebviewUrl::External(
-                            format!("http://127.0.0.1:{port}/index.html").parse().unwrap(),
-                        )
+                        hot_webview_url(&updater.get_state().current_version)
                     } else {
                         WebviewUrl::App("index.html".into())
                     }
@@ -798,7 +767,7 @@ pub fn run() {
                 db,
                 ai,
                 updater: Arc::clone(&updater),
-                hot_server: hot_server_slot,
+                hot_root: RwLock::new(initial_hot_root),
                 closing_confirmed: AtomicBool::new(false),
                 last_normal_size: Mutex::new((win_cfg.width, win_cfg.height)),
             });
@@ -984,4 +953,32 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn test_resolve_hot_protocol_file_and_mime() {
+        let base = std::env::temp_dir().join(format!("vault_hot_proto_{}", Uuid::new_v4()));
+        fs::create_dir_all(base.join("assets")).unwrap();
+        fs::write(base.join("index.html"), b"<html>ok</html>").unwrap();
+        fs::write(base.join("assets").join("app.js"), b"console.log(1)").unwrap();
+        fs::write(base.join("secret.txt"), b"nope").unwrap();
+
+        let root_file = resolve_hot_protocol_file(&base, "/").unwrap();
+        assert_eq!(root_file.file_name().unwrap(), "index.html");
+        assert_eq!(static_mime(&root_file), "text/html; charset=utf-8");
+
+        let js_file = resolve_hot_protocol_file(&base, "/assets/app.js?v=2.4.0").unwrap();
+        assert_eq!(js_file.file_name().unwrap(), "app.js");
+        assert_eq!(static_mime(&js_file), "application/javascript; charset=utf-8");
+
+        assert!(resolve_hot_protocol_file(&base, "/../secret.txt").is_none());
+        assert!(resolve_hot_protocol_file(&base, "/assets/missing.js").is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

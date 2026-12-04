@@ -1,5 +1,18 @@
 # 更新日志
 
+## v2.4.0
+
+### 主要更新
+
+- **改用 `vault-hot` 原生自定义协议彻底修复热更新回滚问题**：
+  - 将渲染层热更新加载方式从 `127.0.0.1` 本地 HTTP 服务切换为 Tauri 原生自定义协议 `vault-hot`（`http://vault-hot.localhost` / `vault-hot://localhost`），使热更页面与内置页面同样被识别为 `Origin::Local` 本地信任源，彻底解决 Tauri 2.13 拦截非本地源自定义 IPC 命令导致 `updater_confirm_boot` 心跳超时并自动回滚到旧版的问题。
+  - 移除本地 TCP 端口监听线程与 `capabilities/default.json` 中的 `remote` HTTP URL 放行配置，消除端口占用及本地代理/防火墙干扰，安全性更高。
+
+### 安装说明
+
+- **Windows**：`v2.3.0` 用户可直接通过应用内悬浮更新卡片一键下载并覆盖升级至 `v2.4.0`（或手动下载 `ProjectArchiveVault-Setup-2.4.0-x64.exe`）。升级至 `v2.4.0` 后，后续小版本前端热更新均可秒级生效且不再回滚。
+- **macOS**：Apple Silicon 芯片请下载 `ProjectArchiveVault-2.4.0-arm64.dmg`，Intel 芯片请下载 `ProjectArchiveVault-2.4.0-x64.dmg`；拖入「应用程序」后如遇系统拦截，在终端执行 `xattr -cr /Applications/项目档案库.app` 即可打开。
+
 ## v2.3.1
 
 ### 主要更新
