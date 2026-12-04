@@ -367,12 +367,18 @@ async function handleBannerOpenRelease(): Promise<void> {
 
 async function handleManualCheckUpdates(): Promise<void> {
   const current = updateState.value
-  if (current && (current.status === 'available' || current.status === 'downloaded')) {
+  if (current && current.status === 'downloaded') {
     if (current.ignoredVersion && current.ignoredVersion === current.latestVersion) {
       updateState.value = await window.vaultApi.clearIgnoredUpdateVersion()
     }
     updateBannerDismissed.value = false
     return
+  }
+  if (current && current.status === 'available') {
+    if (current.ignoredVersion && current.ignoredVersion === current.latestVersion) {
+      updateState.value = await window.vaultApi.clearIgnoredUpdateVersion()
+    }
+    updateBannerDismissed.value = false
   }
 
   const res = await window.vaultApi.checkForUpdates()

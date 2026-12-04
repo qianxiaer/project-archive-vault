@@ -1,5 +1,18 @@
 # 更新日志
 
+## v2.4.1
+
+### 主要更新
+
+- **修复已有新版提示时发布更高版本不刷新的问题**：
+  - 点击首页顶部「发现新版」按钮且当前尚未下载安装包（`status === 'available'`）时，除展开现有提示卡片外还会向 GitHub 拉取最新 Release 信息，及时刷新至更高版本号。
+  - 后端 `should_run_auto_check` 与 `check_for_updates` 放行 `available` 状态的定时与切回窗口检测（仅拦截检测中、下载中及待安装状态），并在静默检测遇网络抖动时保留已有可用版本提示不被抹除。
+
+### 安装说明
+
+- **轻量热更新（推荐）**：已安装 `v2.4.0` 的客户端（`minShellVersion: 2.4.0`）可通过原生 `vault-hot` 协议在右下角更新卡片点击「一键热更新」秒级生效，无需重新安装安装包。
+- **全量安装包**：首次安装或从更早版本升级请下载 `ProjectArchiveVault-Setup-2.4.1-x64.exe`（Windows）或 `ProjectArchiveVault-2.4.1-arm64.dmg` / `x64.dmg`（macOS）。
+
 ## v2.4.0
 
 ### 主要更新

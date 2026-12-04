@@ -379,7 +379,7 @@ impl AppUpdaterService {
         let status = self.state.lock().unwrap().status.clone();
         if matches!(
             status.as_str(),
-            "checking" | "available" | "downloading" | "applying" | "downloaded"
+            "checking" | "downloading" | "applying" | "downloaded"
         ) {
             return false;
         }
@@ -518,8 +518,7 @@ impl AppUpdaterService {
         if matches!(
             cur_status.as_str(),
             "downloading" | "applying" | "downloaded"
-        ) || (silent && cur_status == "available")
-        {
+        ) {
             return ActionResult::success(self.get_state());
         }
         if self.is_checking.swap(true, Ordering::SeqCst) {
@@ -797,6 +796,15 @@ impl AppUpdaterService {
 
     fn fail_check(&self, app: &AppHandle, silent: bool, message: String) -> ActionResult<UpdateState> {
         if silent {
+            let cur = self.get_state();
+            if cur.status == "available" {
+                return ActionResult {
+                    ok: false,
+                    canceled: None,
+                    message: Some(message),
+                    data: Some(cur),
+                };
+            }
             let next = self.patch_state(Some(app), |s| {
                 s.status = "idle".to_string();
                 s.message.clear();
@@ -1346,6 +1354,12 @@ mod tests {
         svc.is_checking.store(false, Ordering::SeqCst);
 
         svc.state.lock().unwrap().status = "available".to_string();
+        assert!(svc.should_run_auto_check(Duration::from_secs(0)));
+
+        svc.state.lock().unwrap().status = "downloading".to_string();
+        assert!(!svc.should_run_auto_check(Duration::from_secs(0)));
+
+        svc.state.lock().unwrap().status = "downloaded".to_string();
         assert!(!svc.should_run_auto_check(Duration::from_secs(0)));
 
         let _ = fs::remove_dir_all(&base);
