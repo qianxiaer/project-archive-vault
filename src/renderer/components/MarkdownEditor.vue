@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import {
@@ -97,9 +97,14 @@ const effectiveMode = computed<ViewMode>(() =>
 // 可折叠大纲目录状态
 const tocOpen = ref(false)
 
+const rootRef = ref<HTMLElement | null>(null)
+const toolbarRef = ref<HTMLElement | null>(null)
+const tocListRef = ref<HTMLElement | null>(null)
 const textareaRef = ref<HTMLTextAreaElement | null>(null)
 const previewRef = ref<HTMLDivElement | null>(null)
 const fileInputRef = ref<HTMLInputElement | null>(null)
+const toolbarHeight = ref(45)
+const activeHeadingId = ref('')
 
 // 图片灯箱预览状态
 const lightbox = ref<{
@@ -209,13 +214,161 @@ const previewRender = computed(() =>
 const renderedHtml = computed(() => previewRender.value.html)
 const tocItems = computed(() => previewRender.value.toc)
 
+function getHeadingScrollContainer(): HTMLElement | null {
+  if (effectiveMode.value === 'split') return previewRef.value
+  if (effectiveMode.value === 'preview') return outerScrollEl
+  return null
+}
+
+function findScrollParent(el: HTMLElement | null): HTMLElement | null {
+  let curr = el?.parentElement || null
+  while (curr) {
+    const style = window.getComputedStyle(curr)
+    if (/(auto|scroll)/.test(style.overflowY)) {
+      return curr
+    }
+    curr = curr.parentElement
+  }
+  return null
+}
+
+let outerScrollEl: HTMLElement | null = null
+let toolbarResizeObserver: ResizeObserver | null = null
+let scrollSpyRaf = 0
+let scrollSpyLockTimer: number | null = null
+let isProgrammaticScroll = false
+
+function ensureTocButtonVisible(btn: HTMLElement | null | undefined): void {
+  const list = tocListRef.value
+  if (!list || !btn) return
+  const listRect = list.getBoundingClientRect()
+  const btnRect = btn.getBoundingClientRect()
+  if (btnRect.top < listRect.top) {
+    list.scrollTop -= listRect.top - btnRect.top + 8
+  } else if (btnRect.bottom > listRect.bottom) {
+    list.scrollTop += btnRect.bottom - listRect.bottom + 8
+  }
+}
+
+function updateActiveHeading(): void {
+  if (isProgrammaticScroll) return
+  const items = tocItems.value
+  if (items.length === 0) {
+    activeHeadingId.value = ''
+    return
+  }
+  if (effectiveMode.value === 'source') return
+
+  const container = getHeadingScrollContainer()
+  const previewEl = previewRef.value
+  if (!container || !previewEl) {
+    activeHeadingId.value = items[0].id
+    return
+  }
+
+  const headings = Array.from(previewEl.querySelectorAll<HTMLElement>('h1[id], h2[id], h3[id]'))
+  if (headings.length === 0) {
+    activeHeadingId.value = ''
+    return
+  }
+
+  const containerRect = container.getBoundingClientRect()
+  const stickyOffset = effectiveMode.value === 'preview' ? toolbarHeight.value : 0
+  const triggerY = containerRect.top + stickyOffset + 32
+
+  let matchedId = headings[0].id
+  for (const h of headings) {
+    if (h.getBoundingClientRect().top <= triggerY) {
+      matchedId = h.id
+    } else {
+      break
+    }
+  }
+
+  // 若已滚动至最底部，优先高亮最后一个可见末段标题
+  const atBottom =
+    container.scrollHeight > container.clientHeight &&
+    container.scrollTop + container.clientHeight >= container.scrollHeight - 8
+  if (atBottom) {
+    const last = headings[headings.length - 1]
+    if (last.getBoundingClientRect().top < containerRect.bottom) {
+      matchedId = last.id
+    }
+  }
+
+  if (activeHeadingId.value !== matchedId) {
+    activeHeadingId.value = matchedId
+    nextTick(() => {
+      const btn = tocListRef.value?.querySelector<HTMLElement>(`[data-toc-id="${matchedId}"]`)
+      ensureTocButtonVisible(btn)
+    })
+  }
+}
+
+function releaseProgrammaticScrollLock(): void {
+  isProgrammaticScroll = false
+  if (scrollSpyLockTimer) {
+    window.clearTimeout(scrollSpyLockTimer)
+    scrollSpyLockTimer = null
+  }
+}
+
+function scheduleScrollSpy(): void {
+  if (isProgrammaticScroll) return
+  if (scrollSpyRaf) return
+  scrollSpyRaf = window.requestAnimationFrame(() => {
+    scrollSpyRaf = 0
+    updateActiveHeading()
+  })
+}
+
+function handleOuterScroll(): void {
+  if (effectiveMode.value === 'preview') {
+    scheduleScrollSpy()
+  }
+}
+
+function handlePreviewScroll(): void {
+  syncScroll('preview')
+  if (effectiveMode.value === 'split') {
+    scheduleScrollSpy()
+  }
+}
+
 function scrollToHeading(id: string): void {
   if (effectiveMode.value === 'source') {
     viewMode.value = 'split'
   }
+  if (toolbarRef.value) {
+    toolbarHeight.value = Math.ceil(toolbarRef.value.getBoundingClientRect().height)
+  }
+  activeHeadingId.value = id
+  isProgrammaticScroll = true
+  if (scrollSpyLockTimer) window.clearTimeout(scrollSpyLockTimer)
+  scrollSpyLockTimer = window.setTimeout(() => {
+    isProgrammaticScroll = false
+    scrollSpyLockTimer = null
+  }, 700)
+
   nextTick(() => {
+    const btn = tocListRef.value?.querySelector<HTMLElement>(`[data-toc-id="${id}"]`)
+    ensureTocButtonVisible(btn)
+
     const target = previewRef.value?.querySelector(`#${id}`)
-    if (target instanceof HTMLElement) {
+    if (!(target instanceof HTMLElement)) {
+      releaseProgrammaticScrollLock()
+      return
+    }
+    const container = getHeadingScrollContainer()
+    if (container) {
+      const containerRect = container.getBoundingClientRect()
+      const targetRect = target.getBoundingClientRect()
+      const stickyOffset = effectiveMode.value === 'preview' ? toolbarHeight.value + 16 : 16
+      const maxTop = Math.max(0, container.scrollHeight - container.clientHeight)
+      const rawTop = container.scrollTop + (targetRect.top - containerRect.top) - stickyOffset
+      const clampedTop = Math.min(maxTop, Math.max(0, rawTop))
+      container.scrollTo({ top: clampedTop, behavior: 'smooth' })
+    } else {
       target.scrollIntoView({ behavior: 'smooth', block: 'start' })
     }
   })
@@ -817,8 +970,41 @@ watch(
   }
 )
 
+watch(
+  () => [props.modelValue, effectiveMode.value, props.docId] as const,
+  () => {
+    nextTick(() => updateActiveHeading())
+  }
+)
+
+onMounted(() => {
+  outerScrollEl = findScrollParent(rootRef.value)
+  outerScrollEl?.addEventListener('scroll', handleOuterScroll, { passive: true })
+  outerScrollEl?.addEventListener('wheel', releaseProgrammaticScrollLock, { passive: true })
+  outerScrollEl?.addEventListener('pointerdown', releaseProgrammaticScrollLock, { passive: true })
+
+  if (toolbarRef.value && typeof ResizeObserver !== 'undefined') {
+    const updateToolbarHeight = () => {
+      if (toolbarRef.value) {
+        toolbarHeight.value = Math.ceil(toolbarRef.value.getBoundingClientRect().height)
+      }
+    }
+    updateToolbarHeight()
+    toolbarResizeObserver = new ResizeObserver(updateToolbarHeight)
+    toolbarResizeObserver.observe(toolbarRef.value)
+  }
+
+  nextTick(() => updateActiveHeading())
+})
+
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleGlobalKeydown)
+  outerScrollEl?.removeEventListener('scroll', handleOuterScroll)
+  outerScrollEl?.removeEventListener('wheel', releaseProgrammaticScrollLock)
+  outerScrollEl?.removeEventListener('pointerdown', releaseProgrammaticScrollLock)
+  toolbarResizeObserver?.disconnect()
+  if (scrollSpyLockTimer) window.clearTimeout(scrollSpyLockTimer)
+  if (scrollSpyRaf) window.cancelAnimationFrame(scrollSpyRaf)
   if (scrollSyncTimer) window.clearTimeout(scrollSyncTimer)
   if (unlistenAiProgress) {
     unlistenAiProgress()
@@ -829,11 +1015,13 @@ onBeforeUnmount(() => {
 
 <template>
   <div
-    class="flex flex-col rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 overflow-hidden"
+    ref="rootRef"
+    class="flex flex-col rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900"
   >
-    <!-- 顶部工具栏（只读态也保留大纲目录入口） -->
+    <!-- 顶部工具栏（吸顶固定，只读态也保留大纲目录入口） -->
     <div
-      class="relative flex flex-wrap items-center gap-0.5 px-2.5 py-2 border-b border-slate-200/80 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/60"
+      ref="toolbarRef"
+      class="sticky top-0 z-20 rounded-t-[11px] flex flex-wrap items-center gap-0.5 px-2.5 py-2 border-b border-slate-200/80 dark:border-slate-800 bg-slate-50 dark:bg-slate-800"
     >
       <template v-if="editable !== false">
         <button
@@ -1317,8 +1505,61 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 正文区：支持分栏 / 纯源码 / 纯阅读 + 可折叠大纲目录 -->
-    <div class="relative flex-1 flex min-h-0 bg-white dark:bg-slate-900">
+    <!-- 正文区：左侧吸顶可折叠大纲目录 + 右侧分栏 / 纯源码 / 纯阅读 -->
+    <div class="relative flex-1 flex items-start min-h-0 bg-white dark:bg-slate-900 rounded-b-xl">
+      <!-- 左侧吸顶大纲目录侧栏 -->
+      <aside
+        v-if="tocOpen"
+        class="w-52 shrink-0 border-r border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 flex flex-col self-start sticky rounded-bl-xl"
+        :style="{
+          top: `${toolbarHeight}px`,
+          maxHeight: `calc(100vh - ${toolbarHeight + 92}px)`
+        }"
+      >
+        <div
+          class="px-3 py-2 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between text-[11px] font-semibold text-slate-500 dark:text-slate-400"
+        >
+          <span>文档大纲</span>
+          <button
+            type="button"
+            class="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800"
+            title="关闭大纲"
+            @click="tocOpen = false"
+          >
+            <X class="w-3.5 h-3.5" />
+          </button>
+        </div>
+        <div ref="tocListRef" class="flex-1 overflow-y-auto p-2 space-y-0.5">
+          <button
+            v-for="item in tocItems"
+            :key="item.id"
+            :data-toc-id="item.id"
+            type="button"
+            class="w-full text-left pr-2 py-1 rounded-r-md text-xs border-l-2 truncate transition-colors"
+            :class="[
+              activeHeadingId === item.id
+                ? 'bg-indigo-50 text-indigo-700 border-indigo-600 dark:bg-indigo-950/70 dark:text-indigo-300 dark:border-indigo-400 font-semibold'
+                : 'border-transparent text-slate-600 dark:text-slate-300 hover:bg-indigo-50/60 hover:text-indigo-700 dark:hover:bg-indigo-950/40 dark:hover:text-indigo-300',
+              item.level === 1
+                ? 'pl-2 font-semibold'
+                : item.level === 2
+                  ? 'pl-4'
+                  : 'pl-6 text-[11px]'
+            ]"
+            :title="item.text"
+            @click="scrollToHeading(item.id)"
+          >
+            {{ item.text }}
+          </button>
+          <div
+            v-if="tocItems.length === 0"
+            class="px-2 py-4 text-center text-[11px] text-slate-400 dark:text-slate-500"
+          >
+            暂无 H1–H3 标题
+          </div>
+        </div>
+      </aside>
+
       <div
         class="flex-1 min-w-0 min-h-0 grid"
         :class="effectiveMode === 'split' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'"
@@ -1329,8 +1570,8 @@ onBeforeUnmount(() => {
           class="flex flex-col min-w-0 min-h-[420px]"
           :class="
             effectiveMode === 'split'
-              ? 'border-b lg:border-b-0 lg:border-r border-slate-200/80 dark:border-slate-800'
-              : ''
+              ? 'border-b lg:border-b-0 lg:border-r border-slate-200/80 dark:border-slate-800 h-[calc(100vh-14rem)]'
+              : 'h-[calc(100vh-13rem)]'
           "
         >
           <div
@@ -1359,6 +1600,7 @@ onBeforeUnmount(() => {
         <div
           v-show="effectiveMode !== 'source'"
           class="flex flex-col min-w-0 min-h-[420px]"
+          :class="effectiveMode === 'split' ? 'h-[calc(100vh-14rem)]' : ''"
         >
           <div
             v-if="effectiveMode === 'split'"
@@ -1369,10 +1611,12 @@ onBeforeUnmount(() => {
           </div>
           <div
             ref="previewRef"
-            class="flex-1 overflow-y-auto min-h-[380px]"
+            class="flex-1 min-h-[380px]"
+            :class="effectiveMode === 'split' ? 'overflow-y-auto' : ''"
             @click="handlePreviewClick"
             @dblclick="handlePreviewDblClick"
-            @scroll="syncScroll('preview')"
+            @scroll="handlePreviewScroll"
+            @wheel.passive="releaseProgrammaticScrollLock"
           >
             <div v-if="renderedHtml" class="vault-md-preview" v-html="renderedHtml" />
             <div
@@ -1384,51 +1628,6 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
-
-      <!-- 可折叠大纲目录侧栏 -->
-      <aside
-        v-if="tocOpen"
-        class="w-52 shrink-0 border-l border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 flex flex-col min-h-0"
-      >
-        <div
-          class="px-3 py-2 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between text-[11px] font-semibold text-slate-500 dark:text-slate-400"
-        >
-          <span>文档大纲</span>
-          <button
-            type="button"
-            class="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800"
-            title="关闭大纲"
-            @click="tocOpen = false"
-          >
-            <X class="w-3.5 h-3.5" />
-          </button>
-        </div>
-        <div class="flex-1 overflow-y-auto p-2 space-y-0.5">
-          <button
-            v-for="item in tocItems"
-            :key="item.id"
-            type="button"
-            class="w-full text-left px-2 py-1 rounded-md text-xs text-slate-600 dark:text-slate-300 hover:bg-indigo-50 hover:text-indigo-700 dark:hover:bg-indigo-950/60 dark:hover:text-indigo-300 truncate transition-colors"
-            :class="
-              item.level === 1
-                ? 'font-semibold'
-                : item.level === 2
-                  ? 'pl-4'
-                  : 'pl-6 text-[11px] text-slate-500 dark:text-slate-400'
-            "
-            :title="item.text"
-            @click="scrollToHeading(item.id)"
-          >
-            {{ item.text }}
-          </button>
-          <div
-            v-if="tocItems.length === 0"
-            class="px-2 py-4 text-center text-[11px] text-slate-400 dark:text-slate-500"
-          >
-            暂无 H1–H3 标题
-          </div>
-        </div>
-      </aside>
     </div>
 
     <!-- 图片全屏灯箱预览 -->

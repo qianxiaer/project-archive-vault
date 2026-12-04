@@ -2916,7 +2916,7 @@ dependencies = [
 
 [[package]]
 name = "project-archive-vault"
-version = "2.6.0"
+version = "2.6.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",

@@ -78,6 +78,7 @@ const showExportMenu = ref(false)
 const newTagInput = ref('')
 const pathCheck = ref<PathCheckResult>({ kind: 'empty', exists: false })
 const loadedId = ref<string | null>(null)
+const mainScrollRef = ref<HTMLElement | null>(null)
 let suppressWatch = false
 let autosaveTimer: number | null = null
 let pathCheckTimer: number | null = null
@@ -87,6 +88,7 @@ function cloneLinks(links: ExtraLink[]): ExtraLink[] {
 }
 
 function loadProjectIntoDraft(record: ProjectRecord | null): void {
+  const switchedDoc = (record?.id ?? null) !== loadedId.value
   suppressWatch = true
   if (autosaveTimer) {
     window.clearTimeout(autosaveTimer)
@@ -116,6 +118,9 @@ function loadProjectIntoDraft(record: ProjectRecord | null): void {
     void runPathCheck(record.location)
   }
   saveState.value = 'saved'
+  if (switchedDoc && mainScrollRef.value) {
+    mainScrollRef.value.scrollTop = 0
+  }
   window.setTimeout(() => {
     suppressWatch = false
   }, 0)
@@ -464,8 +469,9 @@ function formatFullTime(iso: string): string {
         </div>
       </header>
 
-      <!-- 主内容滚动容器 -->
-      <div class="flex-1 overflow-y-auto px-6 py-5 space-y-4">
+      <!-- 主内容滚动容器（零内边距以确保内部吸顶工具栏与大纲严格贴顶，不漏出滚动正文） -->
+      <div ref="mainScrollRef" class="flex-1 overflow-y-auto">
+        <div class="px-6 py-5 space-y-4 min-h-full flex flex-col">
         <!-- 档案基础信息卡 -->
         <div
           class="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-sm space-y-4"
@@ -756,6 +762,7 @@ function formatFullTime(iso: string): string {
             @open-settings="emit('open-settings')"
             @notify="emit('notify', $event)"
           />
+        </div>
         </div>
       </div>
 
