@@ -1,5 +1,18 @@
 # 更新日志
 
+## v2.5.0
+
+### 主要更新
+
+- **启用系统代理与 HTTP/2，彻底打通双轨更新与清单拉取链路**：
+  - 在 `Cargo.toml` 为 `reqwest` 补齐 `system-proxy`、`http2` 与 `charset` 特性，客户端请求自动复用 Windows / macOS 系统代理访问 GitHub Release 资产与 AI 接口，解决此前因 `default-features = false` 关闭系统代理读取而直连 `objects.githubusercontent.com` 超时的问题。
+  - 在 `AppUpdaterService` 新增 `fetch_json_with_retry`，将 `hot-update.json` 与 `installer-manifest.json` 的拉取超时由 `8s` 放宽至 `15s` 并支持自动重试 `1 次`，避免网络抖动误降级为「前往下载安装包」。
+
+### 安装说明
+
+- **Windows**：从旧版升级请安装 `ProjectArchiveVault-Setup-2.5.0-x64.exe`（仅 ~3 MB）。升级至 `v2.5.0` 后，双轨热更新与全量安装包应用内一键下载均在代理/直连环境下稳定可用。
+- **macOS**：Apple Silicon 芯片请下载 `ProjectArchiveVault-2.5.0-arm64.dmg`，Intel 芯片请下载 `ProjectArchiveVault-2.5.0-x64.dmg`；拖入「应用程序」后如遇系统拦截，在终端执行 `xattr -cr /Applications/项目档案库.app` 即可打开。
+
 ## v2.4.1
 
 ### 主要更新

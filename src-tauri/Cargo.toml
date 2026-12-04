@@ -1,6 +1,6 @@
 [package]
 name = "project-archive-vault"
-version = "2.4.1"
+version = "2.5.0"
 description = "项目档案库 - 本地桌面项目档案与富文本说明管理工具"
 authors = ["csh"]
 edition = "2021"
@@ -28,7 +28,7 @@ sha2 = "0.10"
 hex = "0.4"
 regex = "1"
 fancy-regex = "0.14"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "system-proxy", "http2", "charset"] }
 tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"
 keyring = { version = "3", features = ["windows-native", "apple-native"] }

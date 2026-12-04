@@ -643,29 +643,21 @@ impl AppUpdaterService {
             });
 
         if let Some(url) = hot_manifest_url {
-            if let Ok(m_res) = self
-                .client
-                .get(&url)
-                .timeout(Duration::from_secs(8))
-                .header("User-Agent", &ua)
-                .send()
+            if let Some(parsed) = self
+                .fetch_json_with_retry::<HotUpdateManifest>(&url, &ua)
                 .await
             {
-                if m_res.status().is_success() {
-                    if let Ok(parsed) = m_res.json::<HotUpdateManifest>().await {
-                        if let Some(z_asset) = api_assets.iter().find(|a| {
-                            a.name.as_deref() == Some(parsed.asset_name.as_str())
-                                && a.browser_download_url.is_some()
-                        }) {
-                            hot_zip_url = z_asset.browser_download_url.clone().unwrap_or_default();
-                            hot_zip_size = parsed.size.max(z_asset.size.unwrap_or(0));
-                            hot_manifest = Some(parsed);
-                        } else if used_redirect_fallback && !parsed.asset_name.is_empty() {
-                            hot_zip_url = format!("{download_base}/{}", parsed.asset_name);
-                            hot_zip_size = parsed.size;
-                            hot_manifest = Some(parsed);
-                        }
-                    }
+                if let Some(z_asset) = api_assets.iter().find(|a| {
+                    a.name.as_deref() == Some(parsed.asset_name.as_str())
+                        && a.browser_download_url.is_some()
+                }) {
+                    hot_zip_url = z_asset.browser_download_url.clone().unwrap_or_default();
+                    hot_zip_size = parsed.size.max(z_asset.size.unwrap_or(0));
+                    hot_manifest = Some(parsed);
+                } else if used_redirect_fallback && !parsed.asset_name.is_empty() {
+                    hot_zip_url = format!("{download_base}/{}", parsed.asset_name);
+                    hot_zip_size = parsed.size;
+                    hot_manifest = Some(parsed);
                 }
             }
         }
@@ -720,34 +712,26 @@ impl AppUpdaterService {
                     });
 
                 if let Some(url) = installer_manifest_url {
-                    if let Ok(im_res) = self
-                        .client
-                        .get(&url)
-                        .timeout(Duration::from_secs(8))
-                        .header("User-Agent", &ua)
-                        .send()
+                    if let Some(im) = self
+                        .fetch_json_with_retry::<InstallerManifest>(&url, &ua)
                         .await
                     {
-                        if im_res.status().is_success() {
-                            if let Ok(im) = im_res.json::<InstallerManifest>().await {
-                                if let Some(info) = im.assets.get(platform_key) {
-                                    if !info.asset_name.is_empty() && !info.sha256.trim().is_empty() {
-                                        let asset_url = api_assets
-                                            .iter()
-                                            .find(|a| a.name.as_deref() == Some(info.asset_name.as_str()))
-                                            .and_then(|a| a.browser_download_url.clone())
-                                            .unwrap_or_else(|| {
-                                                format!("{download_base}/{}", info.asset_name)
-                                            });
-                                        matched_installer = Some(PendingInstallerPackage {
-                                            version: latest_ver.clone(),
-                                            asset_name: info.asset_name.clone(),
-                                            sha256: info.sha256.clone(),
-                                            download_url: asset_url,
-                                            size: info.size,
-                                        });
-                                    }
-                                }
+                        if let Some(info) = im.assets.get(platform_key) {
+                            if !info.asset_name.is_empty() && !info.sha256.trim().is_empty() {
+                                let asset_url = api_assets
+                                    .iter()
+                                    .find(|a| a.name.as_deref() == Some(info.asset_name.as_str()))
+                                    .and_then(|a| a.browser_download_url.clone())
+                                    .unwrap_or_else(|| {
+                                        format!("{download_base}/{}", info.asset_name)
+                                    });
+                                matched_installer = Some(PendingInstallerPackage {
+                                    version: latest_ver.clone(),
+                                    asset_name: info.asset_name.clone(),
+                                    sha256: info.sha256.clone(),
+                                    download_url: asset_url,
+                                    size: info.size,
+                                });
                             }
                         }
                     }
@@ -792,6 +776,33 @@ impl AppUpdaterService {
             s.message = "当前已是最新版本".to_string();
         });
         ActionResult::success(next)
+    }
+
+    async fn fetch_json_with_retry<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+        ua: &str,
+    ) -> Option<T> {
+        for attempt in 0..2 {
+            if let Ok(res) = self
+                .client
+                .get(url)
+                .timeout(Duration::from_secs(15))
+                .header("User-Agent", ua)
+                .send()
+                .await
+            {
+                if res.status().is_success() {
+                    if let Ok(parsed) = res.json::<T>().await {
+                        return Some(parsed);
+                    }
+                }
+            }
+            if attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+        None
     }
 
     fn fail_check(&self, app: &AppHandle, silent: bool, message: String) -> ActionResult<UpdateState> {
