@@ -1,4 +1,4 @@
-use crate::models::{AiConfigUpdateInput, AiPublicConfig, AppSettings};
+use crate::models::{AiAutoSyncConfig, AiConfigUpdateInput, AiPublicConfig, AppSettings};
 use keyring::Entry;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -64,6 +64,8 @@ struct StoredConfig {
     ignored_update_version: String,
     #[serde(default)]
     ai: StoredAiConfig,
+    #[serde(default)]
+    ai_sync: AiAutoSyncConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window_state: Option<WindowStateConfig>,
 }
@@ -105,6 +107,24 @@ fn normalize_ai_stored(raw: Option<StoredAiConfig>) -> StoredAiConfig {
         base_url,
         model,
         api_key_plain: r.api_key_plain.filter(|k| !k.trim().is_empty()),
+    }
+}
+
+pub fn normalize_ai_sync(raw: AiAutoSyncConfig) -> AiAutoSyncConfig {
+    let auto_mode = match raw.auto_mode.trim() {
+        "draft" => "draft".to_string(),
+        "apply" => "apply".to_string(),
+        _ => "manual".to_string(),
+    };
+    let cooldown_minutes = if raw.cooldown_minutes == 0 {
+        30
+    } else {
+        raw.cooldown_minutes.clamp(5, 1440)
+    };
+    AiAutoSyncConfig {
+        detect_on_open: raw.detect_on_open,
+        auto_mode,
+        cooldown_minutes,
     }
 }
 
@@ -234,6 +254,7 @@ impl ConfigService {
                     theme,
                     ignored_update_version: parsed.ignored_update_version.trim().to_string(),
                     ai: normalize_ai_stored(Some(parsed.ai)),
+                    ai_sync: normalize_ai_sync(parsed.ai_sync),
                     window_state: parsed.window_state.map(|ws| WindowStateConfig {
                         width: clamp_window_width(ws.width),
                         height: clamp_window_height(ws.height),
@@ -248,6 +269,7 @@ impl ConfigService {
             theme: fallback_theme,
             ignored_update_version: fallback_ignored,
             ai: fallback_ai,
+            ai_sync: AiAutoSyncConfig::default(),
             window_state: None,
         };
         let _ = Self::save_to_disk(config_path, &initial);
@@ -360,7 +382,20 @@ impl ConfigService {
                 has_api_key: !api_key.is_empty(),
                 api_key_masked: mask_api_key(&api_key),
             },
+            ai_sync: guard.ai_sync.clone(),
         }
+    }
+
+    pub fn get_ai_sync_config(&self) -> AiAutoSyncConfig {
+        let guard = self.inner.lock().unwrap();
+        guard.ai_sync.clone()
+    }
+
+    pub fn save_ai_sync_config(&self, input: AiAutoSyncConfig) -> Result<AppSettings, String> {
+        let mut guard = self.inner.lock().unwrap();
+        guard.ai_sync = normalize_ai_sync(input);
+        Self::save_to_disk(&self.config_path, &guard)?;
+        Ok(self.build_settings_from_guard(&guard))
     }
 
     pub fn get_settings(&self) -> AppSettings {
@@ -500,6 +535,44 @@ mod tests {
         assert_eq!(clamped.width, 1520.0);
         assert_eq!(clamped.height, 2160.0);
         assert!(!clamped.maximized);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_ai_sync_config_persistence_and_clamp() {
+        let dir = std::env::temp_dir().join(format!("vault_cfg_sync_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let svc = ConfigService::with_options(dir.clone(), false);
+
+        let def_sync = svc.get_ai_sync_config();
+        assert!(def_sync.detect_on_open);
+        assert_eq!(def_sync.auto_mode, "manual");
+        assert_eq!(def_sync.cooldown_minutes, 30);
+
+        let updated = svc
+            .save_ai_sync_config(AiAutoSyncConfig {
+                detect_on_open: false,
+                auto_mode: "invalid_mode".to_string(),
+                cooldown_minutes: 2,
+            })
+            .unwrap();
+        assert!(!updated.ai_sync.detect_on_open);
+        assert_eq!(updated.ai_sync.auto_mode, "manual");
+        assert_eq!(updated.ai_sync.cooldown_minutes, 5);
+
+        svc.save_ai_sync_config(AiAutoSyncConfig {
+            detect_on_open: true,
+            auto_mode: "apply".to_string(),
+            cooldown_minutes: 9999,
+        })
+        .unwrap();
+
+        let reloaded = ConfigService::with_options(dir.clone(), false);
+        let sync = reloaded.get_ai_sync_config();
+        assert!(sync.detect_on_open);
+        assert_eq!(sync.auto_mode, "apply");
+        assert_eq!(sync.cooldown_minutes, 1440);
 
         let _ = fs::remove_dir_all(&dir);
     }

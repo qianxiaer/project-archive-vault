@@ -598,6 +598,7 @@ onBeforeUnmount(() => {
           :available-tags="availableTags"
           :focus-mode="focusMode"
           :has-ai-key="Boolean(settings?.ai?.hasApiKey)"
+          :ai-sync-config="settings?.aiSync"
           @saved="onProjectSaved"
           @toggle-pin="togglePin"
           @soft-delete="softDelete"

@@ -4,19 +4,23 @@ pub mod backup;
 pub mod config;
 pub mod db;
 pub mod models;
+pub mod project_scan;
 pub mod system;
 pub mod updater;
 
 use crate::ai::AiService;
 use crate::config::ConfigService;
-use crate::db::VaultDatabase;
+use crate::db::{sha256_text, VaultDatabase};
 use crate::models::{
-    ActionResult, AiConfigUpdateInput, AiOptimizeInput, AiOptimizeResult, AiTestReply, AppSettings,
-    DashboardData, FilePathPayload, ImportCountPayload, OrphanAssetsCleanupResult,
-    OrphanAssetsScanResult, PathCheckResult, ProjectCreateInput, ProjectFilter, ProjectRecord,
-    ProjectStats, ProjectUpdateInput, SaveImageInput, UpdateState,
+    ActionResult, AiAutoSyncConfig, AiConfigUpdateInput, AiOptimizeInput, AiOptimizeResult,
+    AiTestReply, AppSettings, DashboardData, FilePathPayload, ImportCountPayload,
+    OrphanAssetsCleanupResult, OrphanAssetsScanResult, PathCheckResult, ProjectCreateInput,
+    ProjectFilter, ProjectNotesHistoryItem, ProjectRecord, ProjectStats, ProjectSyncCheckResult,
+    ProjectSyncDraft, ProjectSyncRunInput, ProjectSyncRunResult, ProjectUpdateInput,
+    SaveImageInput, UpdateState,
 };
 use crate::updater::AppUpdaterService;
+use chrono::{DateTime, Utc};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -519,6 +523,467 @@ fn ai_cancel(state: State<'_, AppState>, request_id: String) {
     state.ai.cancel(&request_id);
 }
 
+fn compute_cooldown_remaining_secs(last_attempt_at: Option<&str>, cooldown_minutes: u32) -> u64 {
+    let Some(ts) = last_attempt_at.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    let Ok(parsed) = DateTime::parse_from_rfc3339(ts) else {
+        return 0;
+    };
+    let elapsed = Utc::now().signed_duration_since(parsed.with_timezone(&Utc));
+    let cooldown_secs = i64::from(cooldown_minutes) * 60;
+    let remaining = cooldown_secs - elapsed.num_seconds();
+    if remaining > 0 {
+        remaining as u64
+    } else {
+        0
+    }
+}
+
+#[tauri::command]
+fn settings_save_ai_sync_config(
+    state: State<'_, AppState>,
+    input: AiAutoSyncConfig,
+) -> ActionResult<AppSettings> {
+    match state.config.save_ai_sync_config(input) {
+        Ok(settings) => ActionResult::success(settings),
+        Err(e) => ActionResult::err(e),
+    }
+}
+
+#[tauri::command]
+async fn project_check_sync(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<ActionResult<ProjectSyncCheckResult>, String> {
+    let project = match state.db.get_project(&project_id) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Ok(ActionResult::err("项目不存在")),
+        Err(e) => return Ok(ActionResult::err(e)),
+    };
+
+    if project.is_deleted {
+        return Ok(ActionResult::success(ProjectSyncCheckResult {
+            supported: false,
+            reason: Some("回收站项目不支持本地同步检测".to_string()),
+            has_changes: false,
+            never_synced: true,
+            is_git_repo: false,
+            git_branch: None,
+            git_head_short: None,
+            new_commits_count: 0,
+            recent_commits: Vec::new(),
+            scanned_files: Vec::new(),
+            current_fingerprint: String::new(),
+            last_synced_at: None,
+            cooldown_remaining_secs: 0,
+            draft: None,
+        }));
+    }
+
+    let sync_state = match state.db.get_sync_state(&project_id) {
+        Ok(s) => s,
+        Err(e) => return Ok(ActionResult::err(e)),
+    };
+    let ai_sync = state.config.get_ai_sync_config();
+    let location = project.location.clone();
+    let since_commit = sync_state
+        .as_ref()
+        .map(|s| s.last_commit.clone())
+        .filter(|c| !c.is_empty());
+
+    let probe = tokio::task::spawn_blocking(move || {
+        project_scan::probe_project_fingerprint(&location, since_commit.as_deref())
+    })
+    .await
+    .map_err(|e| format!("检测任务执行失败: {e}"))?;
+
+    let current_notes_hash = sha256_text(&project.notes_md);
+    let draft = sync_state.as_ref().and_then(|st| {
+        let md = st.draft_md.as_ref()?;
+        let base_hash = st.draft_base_hash.as_deref().unwrap_or("");
+        Some(ProjectSyncDraft {
+            markdown: md.clone(),
+            summary: st
+                .draft_summary
+                .clone()
+                .unwrap_or_else(|| "待确认的更新草稿".to_string()),
+            scanned_files: st.draft_files.clone(),
+            created_at: st.draft_created_at.clone().unwrap_or_default(),
+            has_conflict: !base_hash.is_empty() && base_hash != current_notes_hash,
+        })
+    });
+
+    let last_fp = sync_state
+        .as_ref()
+        .map(|s| s.last_fingerprint.as_str())
+        .unwrap_or("");
+    let ignored_fp = sync_state
+        .as_ref()
+        .map(|s| s.ignored_fingerprint.as_str())
+        .unwrap_or("");
+    let never_synced = last_fp.is_empty();
+    let has_changes = probe.supported
+        && !probe.fingerprint.is_empty()
+        && probe.fingerprint != last_fp
+        && probe.fingerprint != ignored_fp;
+    let cooldown_remaining_secs = compute_cooldown_remaining_secs(
+        sync_state.as_ref().and_then(|s| s.last_attempt_at.as_deref()),
+        ai_sync.cooldown_minutes,
+    );
+
+    Ok(ActionResult::success(ProjectSyncCheckResult {
+        supported: probe.supported,
+        reason: probe.reason,
+        has_changes,
+        never_synced,
+        is_git_repo: probe.is_git_repo,
+        git_branch: probe.git_branch,
+        git_head_short: probe.git_head_short,
+        new_commits_count: probe.new_commits_count,
+        recent_commits: probe.recent_commits,
+        scanned_files: probe.scanned_files,
+        current_fingerprint: probe.fingerprint,
+        last_synced_at: sync_state.and_then(|s| s.last_synced_at),
+        cooldown_remaining_secs,
+        draft,
+    }))
+}
+
+#[tauri::command]
+async fn project_sync_notes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: ProjectSyncRunInput,
+) -> Result<ActionResult<ProjectSyncRunResult>, String> {
+    let project = match state.db.get_project(&input.project_id) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Ok(ActionResult::err("项目不存在")),
+        Err(e) => return Ok(ActionResult::err(e)),
+    };
+    if project.is_deleted {
+        return Ok(ActionResult::err("回收站项目不支持同步更新"));
+    }
+
+    let cfg = state.config.get_ai_runtime_config();
+    if cfg.api_key.trim().is_empty() {
+        return Ok(ActionResult::err("尚未配置 MiniMax API Key，请先在「备份与设置」中填写。"));
+    }
+
+    let prev_state = state.db.get_sync_state(&input.project_id).ok().flatten();
+    let since_commit = prev_state
+        .as_ref()
+        .map(|s| s.last_commit.clone())
+        .filter(|c| !c.is_empty());
+
+    let now_iso = Utc::now().to_rfc3339();
+    let _ = state.db.record_sync_attempt(&input.project_id, &now_iso);
+
+    let location = project.location.clone();
+    let snapshot = match tokio::task::spawn_blocking(move || {
+        project_scan::scan_project_location(&location, since_commit.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Ok(ActionResult::err(e)),
+        Err(e) => return Ok(ActionResult::err(format!("扫描项目失败: {e}"))),
+    };
+
+    let base_hash = sha256_text(&project.notes_md);
+    let ai_res = state
+        .ai
+        .sync_notes(
+            cfg,
+            input.request_id.clone(),
+            &project,
+            &snapshot.snapshot_markdown,
+            input.fast_mode,
+            move |progress| {
+                let _ = app.emit("ai:progress", &progress);
+            },
+        )
+        .await;
+
+    let Some(ai_out) = ai_res.data else {
+        return Ok(ActionResult {
+            ok: ai_res.ok,
+            canceled: ai_res.canceled,
+            message: ai_res.message,
+            data: None,
+        });
+    };
+
+    let commit = snapshot.probe.git_head.clone().unwrap_or_default();
+    let fp = snapshot.probe.fingerprint.clone();
+    let scanned_files = snapshot.probe.scanned_files.clone();
+    let done_iso = Utc::now().to_rfc3339();
+
+    if input.trigger == "auto_apply" {
+        let latest_project = match state.db.get_project(&input.project_id) {
+            Ok(Some(p)) => p,
+            Ok(None) => return Ok(ActionResult::err("项目已被删除")),
+            Err(e) => return Ok(ActionResult::err(e)),
+        };
+
+        if sha256_text(&latest_project.notes_md) == base_hash {
+            if !latest_project.notes_md.trim().is_empty() {
+                if let Err(e) = state.db.push_notes_history(
+                    &input.project_id,
+                    &latest_project.notes_md,
+                    "ai_sync",
+                    &ai_out.summary,
+                ) {
+                    return Ok(ActionResult::err(e));
+                }
+            }
+            let updated = match state.db.update_project(
+                &input.project_id,
+                ProjectUpdateInput {
+                    notes_md: Some(ai_out.markdown.clone()),
+                    ..Default::default()
+                },
+            ) {
+                Ok(p) => p,
+                Err(e) => return Ok(ActionResult::err(e)),
+            };
+            if let Err(e) = state
+                .db
+                .mark_project_synced(&input.project_id, &fp, &commit, &done_iso)
+            {
+                return Ok(ActionResult::err(e));
+            }
+            return Ok(ActionResult::success(ProjectSyncRunResult {
+                markdown: ai_out.markdown,
+                summary: ai_out.summary,
+                scanned_files,
+                model: ai_out.model,
+                protected_secret_count: Some(ai_out.protected_secret_count),
+                usage: ai_out.usage,
+                applied: true,
+                conflict_downgraded: false,
+                project: Some(updated),
+            }));
+        }
+
+        // 用户正在编辑导致冲突：自动降级为待确认草稿，绝不静默覆盖
+        if let Err(e) = state.db.save_sync_draft(
+            &input.project_id,
+            &ai_out.markdown,
+            &ai_out.summary,
+            &fp,
+            &commit,
+            &base_hash,
+            &scanned_files,
+            &done_iso,
+        ) {
+            return Ok(ActionResult::err(e));
+        }
+        return Ok(ActionResult::success(ProjectSyncRunResult {
+            markdown: ai_out.markdown,
+            summary: ai_out.summary,
+            scanned_files,
+            model: ai_out.model,
+            protected_secret_count: Some(ai_out.protected_secret_count),
+            usage: ai_out.usage,
+            applied: false,
+            conflict_downgraded: true,
+            project: None,
+        }));
+    }
+
+    if let Err(e) = state.db.save_sync_draft(
+        &input.project_id,
+        &ai_out.markdown,
+        &ai_out.summary,
+        &fp,
+        &commit,
+        &base_hash,
+        &scanned_files,
+        &done_iso,
+    ) {
+        return Ok(ActionResult::err(e));
+    }
+
+    Ok(ActionResult::success(ProjectSyncRunResult {
+        markdown: ai_out.markdown,
+        summary: ai_out.summary,
+        scanned_files,
+        model: ai_out.model,
+        protected_secret_count: Some(ai_out.protected_secret_count),
+        usage: ai_out.usage,
+        applied: false,
+        conflict_downgraded: false,
+        project: None,
+    }))
+}
+
+#[tauri::command]
+fn project_apply_sync_draft(
+    state: State<'_, AppState>,
+    project_id: String,
+    force_overwrite: Option<bool>,
+) -> ActionResult<ProjectRecord> {
+    let project = match state.db.get_project(&project_id) {
+        Ok(Some(p)) => p,
+        Ok(None) => return ActionResult::err("项目不存在"),
+        Err(e) => return ActionResult::err(e),
+    };
+    if project.is_deleted {
+        return ActionResult::err("回收站项目不支持应用草稿");
+    }
+
+    let sync_state = match state.db.get_sync_state(&project_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => return ActionResult::err("没有待应用的同步草稿"),
+        Err(e) => return ActionResult::err(e),
+    };
+    let Some(draft_md) = sync_state.draft_md else {
+        return ActionResult::err("没有待应用的同步草稿");
+    };
+
+    let base_hash = sync_state.draft_base_hash.as_deref().unwrap_or("");
+    let current_hash = sha256_text(&project.notes_md);
+    if !force_overwrite.unwrap_or(false) && !base_hash.is_empty() && base_hash != current_hash {
+        return ActionResult::err("CONFLICT:正文在生成草稿后已被手动修改，请确认是否覆盖应用。");
+    }
+
+    let summary = sync_state
+        .draft_summary
+        .unwrap_or_else(|| "应用项目同步草稿".to_string());
+    if !project.notes_md.trim().is_empty() {
+        if let Err(e) = state
+            .db
+            .push_notes_history(&project_id, &project.notes_md, "ai_sync", &summary)
+        {
+            return ActionResult::err(e);
+        }
+    }
+
+    let updated = match state.db.update_project(
+        &project_id,
+        ProjectUpdateInput {
+            notes_md: Some(draft_md),
+            ..Default::default()
+        },
+    ) {
+        Ok(p) => p,
+        Err(e) => return ActionResult::err(e),
+    };
+
+    let fp = sync_state.draft_fingerprint.unwrap_or_default();
+    let commit = sync_state.draft_commit.unwrap_or_default();
+    let now_iso = Utc::now().to_rfc3339();
+    if let Err(e) = state
+        .db
+        .mark_project_synced(&project_id, &fp, &commit, &now_iso)
+    {
+        return ActionResult::err(e);
+    }
+
+    ActionResult::success(updated)
+}
+
+#[tauri::command]
+async fn project_discard_sync_draft(
+    state: State<'_, AppState>,
+    project_id: String,
+    ignore_current_change: bool,
+) -> Result<ActionResult<()>, String> {
+    let mut ignore_fp = None;
+    if ignore_current_change {
+        let sync_state = state.db.get_sync_state(&project_id).ok().flatten();
+        if let Some(fp) = sync_state
+            .as_ref()
+            .and_then(|s| s.draft_fingerprint.clone())
+            .filter(|s| !s.is_empty())
+        {
+            ignore_fp = Some(fp);
+        } else if let Ok(Some(project)) = state.db.get_project(&project_id) {
+            let loc = project.location.clone();
+            let since = sync_state.and_then(|s| {
+                if s.last_commit.is_empty() {
+                    None
+                } else {
+                    Some(s.last_commit)
+                }
+            });
+            if let Ok(probe) = tokio::task::spawn_blocking(move || {
+                project_scan::probe_project_fingerprint(&loc, since.as_deref())
+            })
+            .await
+            {
+                if probe.supported && !probe.fingerprint.is_empty() {
+                    ignore_fp = Some(probe.fingerprint);
+                }
+            }
+        }
+    }
+
+    match state
+        .db
+        .discard_sync_draft(&project_id, ignore_fp.as_deref())
+    {
+        Ok(_) => Ok(ActionResult::empty_ok()),
+        Err(e) => Ok(ActionResult::err(e)),
+    }
+}
+
+#[tauri::command]
+fn project_notes_history(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> ActionResult<Vec<ProjectNotesHistoryItem>> {
+    match state.db.list_notes_history(&project_id) {
+        Ok(list) => ActionResult::success(list),
+        Err(e) => ActionResult::err(e),
+    }
+}
+
+#[tauri::command]
+fn project_rollback_notes(
+    state: State<'_, AppState>,
+    project_id: String,
+    history_id: String,
+) -> ActionResult<ProjectRecord> {
+    let project = match state.db.get_project(&project_id) {
+        Ok(Some(p)) => p,
+        Ok(None) => return ActionResult::err("项目不存在"),
+        Err(e) => return ActionResult::err(e),
+    };
+    if project.is_deleted {
+        return ActionResult::err("回收站项目不支持恢复历史版本");
+    }
+
+    let item = match state.db.get_notes_history_item(&project_id, &history_id) {
+        Ok(Some(it)) => it,
+        Ok(None) => return ActionResult::err("目标历史快照不存在"),
+        Err(e) => return ActionResult::err(e),
+    };
+
+    if !project.notes_md.trim().is_empty() {
+        if let Err(e) = state.db.push_notes_history(
+            &project_id,
+            &project.notes_md,
+            "before_rollback",
+            "回滚前自动备份",
+        ) {
+            return ActionResult::err(e);
+        }
+    }
+
+    match state.db.update_project(
+        &project_id,
+        ProjectUpdateInput {
+            notes_md: Some(item.notes_md),
+            ..Default::default()
+        },
+    ) {
+        Ok(updated) => ActionResult::success(updated),
+        Err(e) => ActionResult::err(e),
+    }
+}
+
 #[tauri::command]
 fn updater_get_state(state: State<'_, AppState>) -> UpdateState {
     state.updater.get_state()
@@ -933,9 +1398,16 @@ pub fn run() {
             settings_set_theme,
             settings_change_data_dir,
             settings_save_ai_config,
+            settings_save_ai_sync_config,
             ai_test_connection,
             ai_optimize,
             ai_cancel,
+            project_check_sync,
+            project_sync_notes,
+            project_apply_sync_draft,
+            project_discard_sync_draft,
+            project_notes_history,
+            project_rollback_notes,
             updater_get_state,
             updater_check,
             updater_download,

@@ -1,12 +1,18 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type {
+  ActionResult,
+  AiAutoSyncConfig,
   AiConfigUpdateInput,
   AiOptimizeInput,
   AiStreamProgress,
   ProjectCreateInput,
   ProjectFilter,
+  ProjectNotesHistoryItem,
   ProjectRecord,
+  ProjectSyncCheckResult,
+  ProjectSyncRunInput,
+  ProjectSyncRunResult,
   ProjectUpdateInput,
   SaveImageInput,
   ThemeMode,
@@ -135,6 +141,8 @@ export function installTauriVaultApi(): void {
 
     saveAiConfig: (input: AiConfigUpdateInput) =>
       invoke('settings_save_ai_config', { input }),
+    saveAiSyncConfig: (input: AiAutoSyncConfig) =>
+      invoke('settings_save_ai_sync_config', { input }),
     testAiConnection: (override?: Partial<AiConfigUpdateInput>) =>
       invoke('ai_test_connection', {
         baseUrl: override?.baseUrl,
@@ -162,6 +170,78 @@ export function installTauriVaultApi(): void {
     cancelAiOptimize: (requestId: string) => invoke('ai_cancel', { requestId }),
     onAiProgress: (listener: (progress: AiStreamProgress) => void) =>
       createSafeEventSubscriber<AiStreamProgress>('ai:progress', listener),
+
+    checkProjectSync: async (projectId: string) => {
+      const res = await invoke<ActionResult<ProjectSyncCheckResult>>('project_check_sync', {
+        projectId
+      })
+      if (res.ok && res.data?.draft?.markdown) {
+        return {
+          ...res,
+          data: {
+            ...res.data,
+            draft: {
+              ...res.data.draft,
+              markdown: toDisplayAssetUrls(res.data.draft.markdown)
+            }
+          }
+        }
+      }
+      return res
+    },
+    syncProjectNotes: async (input: ProjectSyncRunInput) => {
+      const res = await invoke<ActionResult<ProjectSyncRunResult>>('project_sync_notes', {
+        input
+      })
+      if (res.ok && res.data) {
+        return {
+          ...res,
+          data: {
+            ...res.data,
+            markdown: toDisplayAssetUrls(res.data.markdown),
+            project: res.data.project ? adaptProjectForView(res.data.project) : undefined
+          }
+        }
+      }
+      return res
+    },
+    applyProjectSyncDraft: async (projectId: string, forceOverwrite?: boolean) => {
+      const res = await invoke<ActionResult<ProjectRecord>>('project_apply_sync_draft', {
+        projectId,
+        forceOverwrite
+      })
+      if (res.ok && res.data) {
+        return { ...res, data: adaptProjectForView(res.data) }
+      }
+      return res
+    },
+    discardProjectSyncDraft: (projectId: string, ignoreCurrentChange: boolean) =>
+      invoke('project_discard_sync_draft', { projectId, ignoreCurrentChange }),
+    getProjectNotesHistory: async (projectId: string) => {
+      const res = await invoke<ActionResult<ProjectNotesHistoryItem[]>>('project_notes_history', {
+        projectId
+      })
+      if (res.ok && res.data) {
+        return {
+          ...res,
+          data: res.data.map((item) => ({
+            ...item,
+            notesMd: toDisplayAssetUrls(item.notesMd)
+          }))
+        }
+      }
+      return res
+    },
+    rollbackProjectNotes: async (projectId: string, historyId: string) => {
+      const res = await invoke<ActionResult<ProjectRecord>>('project_rollback_notes', {
+        projectId,
+        historyId
+      })
+      if (res.ok && res.data) {
+        return { ...res, data: adaptProjectForView(res.data) }
+      }
+      return res
+    },
 
     getUpdateState: () => invoke('updater_get_state'),
     checkForUpdates: () => invoke('updater_check'),

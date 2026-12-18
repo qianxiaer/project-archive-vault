@@ -1,11 +1,12 @@
 use crate::models::{
     DashboardData, DashboardIncompleteProject, DashboardPendingTask, DashboardRecentProject,
-    DashboardTrendPoint, ExtraLink, ProjectCreateInput, ProjectFilter, ProjectRecord, ProjectStats,
-    ProjectUpdateInput, TagCount,
+    DashboardTrendPoint, ExtraLink, ProjectCreateInput, ProjectFilter, ProjectNotesHistoryItem,
+    ProjectRecord, ProjectStats, ProjectUpdateInput, TagCount,
 };
 use chrono::{DateTime, Duration, Local, Utc};
 use regex::Regex;
-use rusqlite::{params, types::Value, Connection};
+use rusqlite::{params, types::Value, Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -273,6 +274,34 @@ fn init_schema_and_seed(conn: &Connection) -> Result<(), String> {
           key TEXT PRIMARY KEY,
           value TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS project_sync_state (
+          project_id TEXT PRIMARY KEY,
+          last_fingerprint TEXT NOT NULL DEFAULT '',
+          last_commit TEXT NOT NULL DEFAULT '',
+          last_synced_at TEXT,
+          last_attempt_at TEXT,
+          draft_md TEXT,
+          draft_summary TEXT,
+          draft_fingerprint TEXT,
+          draft_commit TEXT,
+          draft_base_hash TEXT,
+          draft_files_json TEXT NOT NULL DEFAULT '[]',
+          draft_created_at TEXT,
+          ignored_fingerprint TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS project_notes_history (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          notes_md TEXT NOT NULL,
+          source TEXT NOT NULL DEFAULT 'ai_sync',
+          summary TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_notes_history_project_created
+          ON project_notes_history(project_id, created_at DESC);
         "#,
     )
     .map_err(|e| format!("初始化数据库结构失败: {e}"))?;
@@ -828,6 +857,14 @@ impl VaultDatabase {
         let guard = self.state.lock().unwrap();
         guard
             .conn
+            .execute("DELETE FROM project_sync_state WHERE project_id = ?1", params![id])
+            .map_err(|e| format!("清理同步状态失败: {e}"))?;
+        guard
+            .conn
+            .execute("DELETE FROM project_notes_history WHERE project_id = ?1", params![id])
+            .map_err(|e| format!("清理历史快照失败: {e}"))?;
+        guard
+            .conn
             .execute("DELETE FROM projects WHERE id = ?1", params![id])
             .map_err(|e| format!("彻底删除失败: {e}"))?;
         Ok(())
@@ -839,6 +876,20 @@ impl VaultDatabase {
             .conn
             .query_row("SELECT COUNT(*) FROM projects WHERE is_deleted = 1", [], |r| r.get(0))
             .unwrap_or(0);
+        guard
+            .conn
+            .execute(
+                "DELETE FROM project_sync_state WHERE project_id IN (SELECT id FROM projects WHERE is_deleted = 1)",
+                [],
+            )
+            .map_err(|e| format!("清理回收站同步状态失败: {e}"))?;
+        guard
+            .conn
+            .execute(
+                "DELETE FROM project_notes_history WHERE project_id IN (SELECT id FROM projects WHERE is_deleted = 1)",
+                [],
+            )
+            .map_err(|e| format!("清理回收站历史快照失败: {e}"))?;
         guard
             .conn
             .execute("DELETE FROM projects WHERE is_deleted = 1", [])
@@ -1154,6 +1205,330 @@ impl VaultDatabase {
             incomplete_projects,
         })
     }
+
+    pub fn get_sync_state(&self, project_id: &str) -> Result<Option<StoredSyncState>, String> {
+        let guard = self.state.lock().unwrap();
+        let row = guard
+            .conn
+            .query_row(
+                r#"
+                SELECT project_id, last_fingerprint, last_commit, last_synced_at, last_attempt_at,
+                       draft_md, draft_summary, draft_fingerprint, draft_commit, draft_base_hash,
+                       draft_files_json, draft_created_at, ignored_fingerprint
+                FROM project_sync_state
+                WHERE project_id = ?1
+                "#,
+                params![project_id],
+                |r| {
+                    let files_json: String = r.get(10)?;
+                    let draft_files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+                    Ok(StoredSyncState {
+                        project_id: r.get(0)?,
+                        last_fingerprint: r.get(1)?,
+                        last_commit: r.get(2)?,
+                        last_synced_at: r.get(3)?,
+                        last_attempt_at: r.get(4)?,
+                        draft_md: r.get(5)?,
+                        draft_summary: r.get(6)?,
+                        draft_fingerprint: r.get(7)?,
+                        draft_commit: r.get(8)?,
+                        draft_base_hash: r.get(9)?,
+                        draft_files,
+                        draft_created_at: r.get(11)?,
+                        ignored_fingerprint: r.get(12)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| format!("读取同步状态失败: {e}"))?;
+        Ok(row)
+    }
+
+    pub fn record_sync_attempt(&self, project_id: &str, attempted_at: &str) -> Result<(), String> {
+        let guard = self.state.lock().unwrap();
+        guard
+            .conn
+            .execute(
+                r#"
+                INSERT INTO project_sync_state (project_id, last_attempt_at)
+                VALUES (?1, ?2)
+                ON CONFLICT(project_id) DO UPDATE SET last_attempt_at = excluded.last_attempt_at
+                "#,
+                params![project_id, attempted_at],
+            )
+            .map_err(|e| format!("记录同步尝试时间失败: {e}"))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_sync_draft(
+        &self,
+        project_id: &str,
+        draft_md: &str,
+        summary: &str,
+        fingerprint: &str,
+        commit: &str,
+        base_hash: &str,
+        scanned_files: &[String],
+        created_at: &str,
+    ) -> Result<(), String> {
+        let files_json = serde_json::to_string(scanned_files).unwrap_or_else(|_| "[]".to_string());
+        let guard = self.state.lock().unwrap();
+        guard
+            .conn
+            .execute(
+                r#"
+                INSERT INTO project_sync_state (
+                  project_id, draft_md, draft_summary, draft_fingerprint, draft_commit,
+                  draft_base_hash, draft_files_json, draft_created_at, ignored_fingerprint
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '')
+                ON CONFLICT(project_id) DO UPDATE SET
+                  draft_md = excluded.draft_md,
+                  draft_summary = excluded.draft_summary,
+                  draft_fingerprint = excluded.draft_fingerprint,
+                  draft_commit = excluded.draft_commit,
+                  draft_base_hash = excluded.draft_base_hash,
+                  draft_files_json = excluded.draft_files_json,
+                  draft_created_at = excluded.draft_created_at,
+                  ignored_fingerprint = ''
+                "#,
+                params![
+                    project_id,
+                    draft_md,
+                    summary,
+                    fingerprint,
+                    commit,
+                    base_hash,
+                    files_json,
+                    created_at
+                ],
+            )
+            .map_err(|e| format!("保存同步草稿失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn mark_project_synced(
+        &self,
+        project_id: &str,
+        fingerprint: &str,
+        commit: &str,
+        synced_at: &str,
+    ) -> Result<(), String> {
+        let guard = self.state.lock().unwrap();
+        guard
+            .conn
+            .execute(
+                r#"
+                INSERT INTO project_sync_state (
+                  project_id, last_fingerprint, last_commit, last_synced_at, last_attempt_at,
+                  draft_md, draft_summary, draft_fingerprint, draft_commit, draft_base_hash,
+                  draft_files_json, draft_created_at, ignored_fingerprint
+                )
+                VALUES (?1, ?2, ?3, ?4, ?4, NULL, NULL, NULL, NULL, NULL, '[]', NULL, '')
+                ON CONFLICT(project_id) DO UPDATE SET
+                  last_fingerprint = excluded.last_fingerprint,
+                  last_commit = excluded.last_commit,
+                  last_synced_at = excluded.last_synced_at,
+                  last_attempt_at = excluded.last_attempt_at,
+                  draft_md = NULL,
+                  draft_summary = NULL,
+                  draft_fingerprint = NULL,
+                  draft_commit = NULL,
+                  draft_base_hash = NULL,
+                  draft_files_json = '[]',
+                  draft_created_at = NULL,
+                  ignored_fingerprint = ''
+                "#,
+                params![project_id, fingerprint, commit, synced_at],
+            )
+            .map_err(|e| format!("更新同步状态失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn discard_sync_draft(
+        &self,
+        project_id: &str,
+        ignore_fingerprint: Option<&str>,
+    ) -> Result<(), String> {
+        let guard = self.state.lock().unwrap();
+        if let Some(fp) = ignore_fingerprint.map(str::trim).filter(|s| !s.is_empty()) {
+            guard
+                .conn
+                .execute(
+                    r#"
+                    INSERT INTO project_sync_state (project_id, ignored_fingerprint)
+                    VALUES (?1, ?2)
+                    ON CONFLICT(project_id) DO UPDATE SET
+                      draft_md = NULL,
+                      draft_summary = NULL,
+                      draft_fingerprint = NULL,
+                      draft_commit = NULL,
+                      draft_base_hash = NULL,
+                      draft_files_json = '[]',
+                      draft_created_at = NULL,
+                      ignored_fingerprint = excluded.ignored_fingerprint
+                    "#,
+                    params![project_id, fp],
+                )
+                .map_err(|e| format!("放弃同步草稿失败: {e}"))?;
+        } else {
+            guard
+                .conn
+                .execute(
+                    r#"
+                    UPDATE project_sync_state
+                    SET draft_md = NULL,
+                        draft_summary = NULL,
+                        draft_fingerprint = NULL,
+                        draft_commit = NULL,
+                        draft_base_hash = NULL,
+                        draft_files_json = '[]',
+                        draft_created_at = NULL
+                    WHERE project_id = ?1
+                    "#,
+                    params![project_id],
+                )
+                .map_err(|e| format!("清空同步草稿失败: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn push_notes_history(
+        &self,
+        project_id: &str,
+        notes_md: &str,
+        source: &str,
+        summary: &str,
+    ) -> Result<ProjectNotesHistoryItem, String> {
+        let id = Uuid::new_v4().to_string();
+        let created_at = Utc::now().to_rfc3339();
+        let guard = self.state.lock().unwrap();
+        guard
+            .conn
+            .execute(
+                r#"
+                INSERT INTO project_notes_history (id, project_id, notes_md, source, summary, created_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "#,
+                params![id, project_id, notes_md, source, summary, created_at],
+            )
+            .map_err(|e| format!("保存历史快照失败: {e}"))?;
+
+        guard
+            .conn
+            .execute(
+                r#"
+                DELETE FROM project_notes_history
+                WHERE project_id = ?1
+                  AND id NOT IN (
+                    SELECT id FROM project_notes_history
+                    WHERE project_id = ?1
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT 5
+                  )
+                "#,
+                params![project_id],
+            )
+            .map_err(|e| format!("清理过期历史快照失败: {e}"))?;
+
+        Ok(ProjectNotesHistoryItem {
+            id,
+            project_id: project_id.to_string(),
+            notes_md: notes_md.to_string(),
+            source: source.to_string(),
+            summary: summary.to_string(),
+            created_at,
+        })
+    }
+
+    pub fn list_notes_history(&self, project_id: &str) -> Result<Vec<ProjectNotesHistoryItem>, String> {
+        let guard = self.state.lock().unwrap();
+        let mut stmt = guard
+            .conn
+            .prepare(
+                r#"
+                SELECT id, project_id, notes_md, source, summary, created_at
+                FROM project_notes_history
+                WHERE project_id = ?1
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 5
+                "#,
+            )
+            .map_err(|e| format!("查询历史快照失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![project_id], |r| {
+                Ok(ProjectNotesHistoryItem {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    notes_md: r.get(2)?,
+                    source: r.get(3)?,
+                    summary: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| format!("读取历史快照失败: {e}"))?;
+
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(|e| format!("解析历史快照失败: {e}"))?);
+        }
+        Ok(list)
+    }
+
+    pub fn get_notes_history_item(
+        &self,
+        project_id: &str,
+        history_id: &str,
+    ) -> Result<Option<ProjectNotesHistoryItem>, String> {
+        let guard = self.state.lock().unwrap();
+        let item = guard
+            .conn
+            .query_row(
+                r#"
+                SELECT id, project_id, notes_md, source, summary, created_at
+                FROM project_notes_history
+                WHERE project_id = ?1 AND id = ?2
+                "#,
+                params![project_id, history_id],
+                |r| {
+                    Ok(ProjectNotesHistoryItem {
+                        id: r.get(0)?,
+                        project_id: r.get(1)?,
+                        notes_md: r.get(2)?,
+                        source: r.get(3)?,
+                        summary: r.get(4)?,
+                        created_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| format!("读取目标历史快照失败: {e}"))?;
+        Ok(item)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredSyncState {
+    pub project_id: String,
+    pub last_fingerprint: String,
+    pub last_commit: String,
+    pub last_synced_at: Option<String>,
+    pub last_attempt_at: Option<String>,
+    pub draft_md: Option<String>,
+    pub draft_summary: Option<String>,
+    pub draft_fingerprint: Option<String>,
+    pub draft_commit: Option<String>,
+    pub draft_base_hash: Option<String>,
+    pub draft_files: Vec<String>,
+    pub draft_created_at: Option<String>,
+    pub ignored_fingerprint: String,
+}
+
+pub fn sha256_text(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hex::encode(hasher.finalize())
 }
 
 #[cfg(test)]
@@ -1300,6 +1675,65 @@ mod tests {
         assert!(rec.notes_md.contains("## 旧标题"));
         assert!(rec.notes_md.contains("**重要**"));
         assert!(rec.notes_html.contains("<h2>旧标题</h2>"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sync_state_history_limit_and_cascade_delete() {
+        let dir = temp_dir("sync_state");
+        let db = VaultDatabase::open(&dir).unwrap();
+        let proj = db
+            .create_project(ProjectCreateInput {
+                name: Some("同步测试项目".to_string()),
+                notes_md: Some("初始内容".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        db.save_sync_draft(
+            &proj.id,
+            "草稿内容",
+            "更新了架构说明",
+            "fp-1",
+            "abc1234",
+            &sha256_text("初始内容"),
+            &["README.md".to_string()],
+            "2026-12-18T10:00:00Z",
+        )
+        .unwrap();
+        let st = db.get_sync_state(&proj.id).unwrap().unwrap();
+        assert_eq!(st.draft_md.as_deref(), Some("草稿内容"));
+        assert_eq!(st.draft_files, vec!["README.md".to_string()]);
+
+        db.discard_sync_draft(&proj.id, Some("fp-1")).unwrap();
+        let st2 = db.get_sync_state(&proj.id).unwrap().unwrap();
+        assert!(st2.draft_md.is_none());
+        assert_eq!(st2.ignored_fingerprint, "fp-1");
+
+        db.mark_project_synced(&proj.id, "fp-2", "def5678", "2026-12-18T10:05:00Z")
+            .unwrap();
+        let st3 = db.get_sync_state(&proj.id).unwrap().unwrap();
+        assert_eq!(st3.last_fingerprint, "fp-2");
+        assert_eq!(st3.ignored_fingerprint, "");
+
+        for i in 1..=7 {
+            db.push_notes_history(
+                &proj.id,
+                &format!("版本 {i}"),
+                "ai_sync",
+                &format!("摘要 {i}"),
+            )
+            .unwrap();
+        }
+        let history = db.list_notes_history(&proj.id).unwrap();
+        assert_eq!(history.len(), 5);
+        assert_eq!(history[0].notes_md, "版本 7");
+        assert_eq!(history[4].notes_md, "版本 3");
+
+        db.hard_delete(&proj.id).unwrap();
+        assert!(db.get_sync_state(&proj.id).unwrap().is_none());
+        assert!(db.list_notes_history(&proj.id).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

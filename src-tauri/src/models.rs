@@ -169,11 +169,108 @@ pub struct AiTestReply {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AiAutoSyncConfig {
+    #[serde(default = "default_true")]
+    pub detect_on_open: bool,
+    #[serde(default = "default_auto_mode")]
+    pub auto_mode: String,
+    #[serde(default = "default_cooldown_minutes")]
+    pub cooldown_minutes: u32,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_auto_mode() -> String {
+    "manual".to_string()
+}
+
+fn default_cooldown_minutes() -> u32 {
+    30
+}
+
+impl Default for AiAutoSyncConfig {
+    fn default() -> Self {
+        Self {
+            detect_on_open: true,
+            auto_mode: "manual".to_string(),
+            cooldown_minutes: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSyncDraft {
+    pub markdown: String,
+    pub summary: String,
+    pub scanned_files: Vec<String>,
+    pub created_at: String,
+    pub has_conflict: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSyncCheckResult {
+    pub supported: bool,
+    pub reason: Option<String>,
+    pub has_changes: bool,
+    pub never_synced: bool,
+    pub is_git_repo: bool,
+    pub git_branch: Option<String>,
+    pub git_head_short: Option<String>,
+    pub new_commits_count: usize,
+    pub recent_commits: Vec<String>,
+    pub scanned_files: Vec<String>,
+    pub current_fingerprint: String,
+    pub last_synced_at: Option<String>,
+    pub cooldown_remaining_secs: u64,
+    pub draft: Option<ProjectSyncDraft>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSyncRunInput {
+    pub project_id: String,
+    pub request_id: String,
+    pub trigger: String,
+    pub fast_mode: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSyncRunResult {
+    pub markdown: String,
+    pub summary: String,
+    pub scanned_files: Vec<String>,
+    pub model: String,
+    pub protected_secret_count: Option<usize>,
+    pub usage: Option<AiUsage>,
+    pub applied: bool,
+    pub conflict_downgraded: bool,
+    pub project: Option<ProjectRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectNotesHistoryItem {
+    pub id: String,
+    pub project_id: String,
+    pub notes_md: String,
+    pub source: String,
+    pub summary: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub data_dir: String,
     pub default_data_dir: String,
     pub theme: String,
     pub ai: AiPublicConfig,
+    pub ai_sync: AiAutoSyncConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

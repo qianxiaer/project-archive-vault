@@ -19,6 +19,7 @@ import {
   XCircle
 } from 'lucide-vue-next'
 import type {
+  AiAutoSyncMode,
   AppSettings,
   OrphanAssetsScanResult,
   ThemeMode,
@@ -103,6 +104,17 @@ const aiTestStatus = ref<{ ok: boolean; text: string } | null>(null)
 
 const presetModels = ['MiniMax-M3.1-Flash', 'MiniMax-M3', 'MiniMax-M2.7', 'MiniMax-M2.5']
 
+const aiSyncForm = reactive<{
+  detectOnOpen: boolean
+  autoMode: AiAutoSyncMode
+  cooldownMinutes: number
+}>({
+  detectOnOpen: true,
+  autoMode: 'manual',
+  cooldownMinutes: 30
+})
+const aiSyncSaving = ref(false)
+
 watch(
   () => [props.visible, props.settings],
   () => {
@@ -112,9 +124,34 @@ watch(
       aiForm.apiKey = ''
       aiTestStatus.value = null
     }
+    if (props.visible && props.settings?.aiSync) {
+      aiSyncForm.detectOnOpen = props.settings.aiSync.detectOnOpen
+      aiSyncForm.autoMode = props.settings.aiSync.autoMode
+      aiSyncForm.cooldownMinutes = props.settings.aiSync.cooldownMinutes
+    }
   },
   { immediate: true }
 )
+
+async function saveAiSyncSettings(): Promise<void> {
+  aiSyncSaving.value = true
+  try {
+    const res = await window.vaultApi.saveAiSyncConfig({
+      detectOnOpen: aiSyncForm.detectOnOpen,
+      autoMode: aiSyncForm.autoMode,
+      cooldownMinutes: Math.min(1440, Math.max(5, Number(aiSyncForm.cooldownMinutes) || 30))
+    })
+    if (res.ok && res.data) {
+      aiSyncForm.cooldownMinutes = res.data.aiSync.cooldownMinutes
+      emit('settings-updated', res.data)
+      emit('notify', { message: '档案说明同步策略已保存', type: 'success' })
+    } else {
+      emit('notify', { message: res.message || '保存同步策略失败', type: 'error' })
+    }
+  } finally {
+    aiSyncSaving.value = false
+  }
+}
 
 async function saveAiSettings(clearKey = false): Promise<void> {
   aiSaving.value = true
@@ -599,6 +636,95 @@ function handleImportBackup(): void {
                 @click="saveAiSettings(false)"
               >
                 <span>{{ aiSaving ? '保存中...' : '保存 AI 配置' }}</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 档案说明自动同步策略 -->
+          <div
+            class="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-3"
+          >
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                档案「其他说明」本地变更感知与自动同步
+              </span>
+              <span class="text-[11px] text-slate-400">仅扫描白名单文档与 Git 历史</span>
+            </div>
+
+            <label class="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+              <input v-model="aiSyncForm.detectOnOpen" type="checkbox" class="accent-indigo-600 rounded" />
+              <span>打开本地项目档案时自动检测变更（纯本地指纹比对，不消耗额度）</span>
+            </label>
+
+            <div class="space-y-1.5">
+              <div class="text-xs font-medium text-slate-600 dark:text-slate-300">触发同步策略</div>
+              <div class="space-y-1.5 text-xs">
+                <label class="flex items-start gap-2 cursor-pointer text-slate-600 dark:text-slate-300">
+                  <input
+                    v-model="aiSyncForm.autoMode"
+                    type="radio"
+                    value="manual"
+                    class="accent-indigo-600 mt-0.5"
+                  />
+                  <span>
+                    <strong class="text-slate-800 dark:text-slate-100">仅检测提醒，手动点击同步（推荐）</strong>
+                    <span class="block text-[11px] text-slate-400">检测到代码或配置变化时显示提示条，点一下再调用 MiniMax</span>
+                  </span>
+                </label>
+                <label class="flex items-start gap-2 cursor-pointer text-slate-600 dark:text-slate-300">
+                  <input
+                    v-model="aiSyncForm.autoMode"
+                    type="radio"
+                    value="draft"
+                    class="accent-indigo-600 mt-0.5"
+                  />
+                  <span>
+                    <strong class="text-slate-800 dark:text-slate-100">检测到变更时自动生成待确认草稿</strong>
+                    <span class="block text-[11px] text-slate-400">打开即自动在后台融合生成新草稿，确认后一键写入并备份旧版</span>
+                  </span>
+                </label>
+                <label class="flex items-start gap-2 cursor-pointer text-slate-600 dark:text-slate-300">
+                  <input
+                    v-model="aiSyncForm.autoMode"
+                    type="radio"
+                    value="apply"
+                    class="accent-indigo-600 mt-0.5"
+                  />
+                  <span>
+                    <strong class="text-slate-800 dark:text-slate-100">检测到变更时静默更新正文（自动留快照可回滚）</strong>
+                    <span class="block text-[11px] text-slate-400">自动融合写回正文；若检测到你正在编辑冲突会自动降级为草稿</span>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div
+              v-if="aiSyncForm.autoMode !== 'manual'"
+              class="flex items-center justify-between gap-2 pt-1 border-t border-slate-200/70 dark:border-slate-700/70"
+            >
+              <span class="text-xs text-slate-600 dark:text-slate-300">
+                单项目自动同步冷却间隔（防频繁修改刷额度）
+              </span>
+              <div class="flex items-center gap-1.5">
+                <input
+                  v-model.number="aiSyncForm.cooldownMinutes"
+                  type="number"
+                  min="5"
+                  max="1440"
+                  class="w-20 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-right focus:outline-none focus:border-indigo-500"
+                />
+                <span class="text-xs text-slate-500">分钟</span>
+              </div>
+            </div>
+
+            <div class="flex items-center justify-end">
+              <button
+                type="button"
+                :disabled="aiSyncSaving"
+                class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 text-xs font-medium disabled:opacity-50"
+                @click="saveAiSyncSettings"
+              >
+                <span>{{ aiSyncSaving ? '保存中...' : '保存同步策略' }}</span>
               </button>
             </div>
           </div>

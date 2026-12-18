@@ -1,5 +1,21 @@
 # 更新日志
 
+## v2.7.0
+
+### 主要更新
+
+- **新增基于 MiniMax 的本地项目变更感知与档案「其他说明」自动同步**：
+  - 新增本地项目安全扫描模块 `project_scan.rs`，仅采集白名单工程文档（`README.md`、`CHANGELOG.md`、`package.json`、`Cargo.toml`、`pyproject.toml`、`pom.xml`、`go.mod`、`docker-compose.yml` 等）、1~2 层浅层目录树及 Git 分支/新增提交与 `diff --stat` 动态，严格拦截 `.env*`、`.key`、`.pem` 等敏感文件，并基于路径、Git 状态与内容哈希生成本地变更指纹，未变更时不消耗任何 AI 额度。
+  - 扩展 `AiService::sync_notes` 与 `build_sync_prompts`，将本地快照与已有手写「其他说明」增量融合，100% 保留原有图片占位符（`[[VAULT_IMG_N]]`）、凭据占位符（`[[VAULT_SECRET_N]]`）、排坑备注与 `- [x]`/`- [ ]` 待办状态，同时对项目快照中的潜在敏感键值进行 `mask_unrestorable_secrets` 脱敏保护。
+  - 数据库新增 `project_sync_state` 与 `project_notes_history` 两张表（自动平滑建表，兼容旧库与 `.zip` 备份恢复），支持待确认草稿暂存、编辑冲突保护（自动直写冲突时自动降级为草稿）以及单项目最近 5 版正文快照回滚。
+  - 详情页（`ProjectDetail.vue`）新增「同步项目说明」「历史版本」按钮与轻量变更感知提示条，配套新增审阅对比与历史回滚弹窗（`ProjectSyncModal.vue`）；设置页（`SettingsModal.vue`）新增打开自动检测开关、3 档同步策略（仅提醒手动同步 / 自动生成草稿 / 静默更新）及冷却时间控制（5~1440 分钟）。
+
+### 安装说明
+
+- **版本壳体升级提醒（`minShellVersion: 2.7.0`）**：本次更新新增 Rust 后端本地扫描模块、数据库同步表结构与 Tauri 命令，客户端将自动引导下载完整安装包完成升级；升级后无需手动迁移数据，原有全部项目与附件截图保持完整兼容。
+- **Windows**：下载并运行 `ProjectArchiveVault-Setup-2.7.0-x64.exe`。
+- **macOS**：Apple Silicon 芯片下载 `ProjectArchiveVault-2.7.0-arm64.dmg`，Intel 芯片下载 `ProjectArchiveVault-2.7.0-x64.dmg`；拖入「应用程序」后如遇系统拦截，在终端执行 `xattr -cr /Applications/项目档案库.app` 即可打开。
+
 ## v2.6.1
 
 ### 主要更新

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import {
   AlertTriangle,
   Check,
@@ -11,25 +11,34 @@ import {
   ExternalLink,
   FileText,
   FolderOpen,
+  GitBranch,
   Globe,
+  History,
+  Loader2,
   Maximize2,
   Minimize2,
   Pin,
   Plus,
+  RefreshCw,
   RotateCcw,
   Save,
+  Sparkles,
   Trash2,
   X
 } from 'lucide-vue-next'
 import type {
+  AiAutoSyncConfig,
   AiProjectContext,
   ExtraLink,
   PathCheckResult,
+  ProjectNotesHistoryItem,
   ProjectRecord,
   ProjectStatus,
+  ProjectSyncCheckResult,
   ProjectType,
   ProjectUpdateInput
 } from '../../shared/types'
+import ProjectSyncModal from './ProjectSyncModal.vue'
 const MarkdownEditor = defineAsyncComponent(() => import('./MarkdownEditor.vue'))
 
 const props = defineProps<{
@@ -37,6 +46,7 @@ const props = defineProps<{
   availableTags: string[]
   focusMode: boolean
   hasAiKey?: boolean
+  aiSyncConfig?: AiAutoSyncConfig
 }>()
 
 const emit = defineEmits<{
@@ -82,6 +92,21 @@ const mainScrollRef = ref<HTMLElement | null>(null)
 let suppressWatch = false
 let autosaveTimer: number | null = null
 let pathCheckTimer: number | null = null
+
+const syncCheck = ref<ProjectSyncCheckResult | null>(null)
+const syncChecking = ref(false)
+const syncRunning = ref(false)
+const syncStage = ref<'connecting' | 'thinking' | 'generating'>('connecting')
+const syncThinkingChars = ref(0)
+const syncContentChars = ref(0)
+const syncModalVisible = ref(false)
+const syncModalMode = ref<'draft' | 'history'>('draft')
+const syncModalBusy = ref(false)
+const notesHistory = ref<ProjectNotesHistoryItem[]>([])
+const historyLoading = ref(false)
+let activeSyncRequestId = ''
+let unlistenSyncProgress: (() => void) | null = null
+const autoTriggeredFingerprints = new Set<string>()
 
 function cloneLinks(links: ExtraLink[]): ExtraLink[] {
   return links.map((l) => ({ ...l }))
@@ -132,16 +157,37 @@ async function runPathCheck(target: string): Promise<void> {
     pathCheck.value = { kind: 'empty', exists: false }
     return
   }
+  const prevSupported = syncCheck.value?.supported ?? false
   pathCheck.value = await window.vaultApi.checkPath(trimmed)
+  if (
+    pathCheck.value.kind === 'local' &&
+    pathCheck.value.exists &&
+    loadedId.value &&
+    !props.project?.isDeleted &&
+    !prevSupported &&
+    props.aiSyncConfig?.detectOnOpen !== false
+  ) {
+    void runSyncCheck(loadedId.value, false)
+  }
 }
 
 watch(
   () => props.project?.id,
   async (_newId, oldId) => {
+    if (syncRunning.value && activeSyncRequestId) {
+      void window.vaultApi.cancelAiOptimize(activeSyncRequestId)
+      syncRunning.value = false
+      activeSyncRequestId = ''
+    }
+    syncCheck.value = null
+    syncModalVisible.value = false
     if (oldId && saveState.value === 'dirty') {
       await saveTargetById(oldId)
     }
     loadProjectIntoDraft(props.project)
+    if (props.project && !props.project.isDeleted && props.aiSyncConfig?.detectOnOpen !== false) {
+      void runSyncCheck(props.project.id, true)
+    }
   },
   { immediate: true }
 )
@@ -315,6 +361,268 @@ const aiProjectContext = computed<AiProjectContext>(() => ({
   description: draft.description,
   location: draft.location
 }))
+
+const canLocalSync = computed(
+  () => !props.project?.isDeleted && pathCheck.value.kind === 'local' && pathCheck.value.exists
+)
+
+const syncStatusText = computed(() => {
+  if (!syncRunning.value) return ''
+  if (syncStage.value === 'connecting') return '正在扫描本地项目并连接 MiniMax...'
+  if (syncStage.value === 'thinking') {
+    return syncThinkingChars.value > 0
+      ? `MiniMax 正在分析变更（思考 ${syncThinkingChars.value} 字）...`
+      : 'MiniMax 正在分析项目快照...'
+  }
+  return syncContentChars.value > 0
+    ? `MiniMax 正在生成增量说明（已输出 ${syncContentChars.value} 字）...`
+    : 'MiniMax 正在生成说明...'
+})
+
+function ensureSyncProgressListener(): void {
+  if (unlistenSyncProgress) return
+  unlistenSyncProgress = window.vaultApi.onAiProgress((progress) => {
+    if (!syncRunning.value || progress.requestId !== activeSyncRequestId) return
+    syncStage.value = progress.stage
+    syncThinkingChars.value = progress.thinkingChars
+    syncContentChars.value = progress.contentChars
+  })
+}
+
+function applyExternalNotesUpdate(updated: ProjectRecord): void {
+  if (loadedId.value !== updated.id) return
+  suppressWatch = true
+  if (autosaveTimer) {
+    window.clearTimeout(autosaveTimer)
+    autosaveTimer = null
+  }
+  draft.notesMd = updated.notesMd
+  saveState.value = 'saved'
+  emit('saved', updated)
+  window.setTimeout(() => {
+    suppressWatch = false
+  }, 0)
+}
+
+async function runSyncCheck(targetId?: string, allowAutoTrigger = true): Promise<void> {
+  const pid = targetId || loadedId.value
+  if (!pid || props.project?.isDeleted) return
+  syncChecking.value = true
+  try {
+    const res = await window.vaultApi.checkProjectSync(pid)
+    if (loadedId.value !== pid) return
+    if (res.ok && res.data) {
+      syncCheck.value = res.data
+      const cfg = props.aiSyncConfig
+      if (
+        allowAutoTrigger &&
+        cfg &&
+        cfg.autoMode !== 'manual' &&
+        res.data.supported &&
+        res.data.hasChanges &&
+        !res.data.draft &&
+        res.data.cooldownRemainingSecs === 0 &&
+        props.hasAiKey &&
+        saveState.value !== 'dirty' &&
+        !syncRunning.value
+      ) {
+        const key = `${pid}:${res.data.currentFingerprint}`
+        if (!autoTriggeredFingerprints.has(key)) {
+          autoTriggeredFingerprints.add(key)
+          void triggerProjectSync(cfg.autoMode === 'apply' ? 'auto_apply' : 'auto_draft')
+        }
+      }
+    }
+  } finally {
+    if (loadedId.value === pid) {
+      syncChecking.value = false
+    }
+  }
+}
+
+async function triggerProjectSync(
+  trigger: 'manual' | 'auto_draft' | 'auto_apply' = 'manual'
+): Promise<void> {
+  const pid = loadedId.value
+  if (!pid || props.project?.isDeleted || syncRunning.value) return
+  if (!props.hasAiKey) {
+    if (trigger === 'manual') {
+      emit('notify', { message: '请先在「备份与设置」中配置 MiniMax API Key', type: 'info' })
+      emit('open-settings')
+    }
+    return
+  }
+
+  if (saveState.value === 'dirty') {
+    await flushSave()
+  }
+
+  ensureSyncProgressListener()
+  const reqId = `sync-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+  activeSyncRequestId = reqId
+  syncRunning.value = true
+  syncStage.value = 'connecting'
+  syncThinkingChars.value = 0
+  syncContentChars.value = 0
+
+  try {
+    const res = await window.vaultApi.syncProjectNotes({
+      projectId: pid,
+      requestId: reqId,
+      trigger,
+      fastMode: true
+    })
+    if (loadedId.value !== pid) return
+    if (res.canceled) {
+      if (trigger === 'manual') {
+        emit('notify', { message: '已取消本次项目说明同步', type: 'info' })
+      }
+      return
+    }
+    if (!res.ok || !res.data) {
+      if (trigger === 'manual') {
+        emit('notify', { message: res.message || '同步项目说明失败', type: 'error' })
+      }
+      return
+    }
+
+    if (res.data.applied && res.data.project) {
+      applyExternalNotesUpdate(res.data.project)
+      emit('notify', {
+        message: `已自动更新「其他说明」：${res.data.summary}`,
+        type: 'success'
+      })
+      await runSyncCheck(pid, false)
+    } else {
+      await runSyncCheck(pid, false)
+      if (res.data.conflictDowngraded) {
+        emit('notify', {
+          message: '检测到你正在手动编辑正文，已安全转为待确认草稿',
+          type: 'info'
+        })
+      } else if (trigger === 'manual') {
+        await loadNotesHistory(pid)
+        syncModalMode.value = 'draft'
+        syncModalVisible.value = true
+      } else {
+        emit('notify', {
+          message: `已生成待确认同步草稿：${res.data.summary}`,
+          type: 'info'
+        })
+      }
+    }
+  } finally {
+    if (activeSyncRequestId === reqId) {
+      syncRunning.value = false
+      activeSyncRequestId = ''
+    }
+  }
+}
+
+async function cancelProjectSync(): Promise<void> {
+  if (!activeSyncRequestId) return
+  await window.vaultApi.cancelAiOptimize(activeSyncRequestId)
+  syncRunning.value = false
+  activeSyncRequestId = ''
+}
+
+async function loadNotesHistory(targetId?: string): Promise<void> {
+  const pid = targetId || loadedId.value
+  if (!pid) return
+  historyLoading.value = true
+  try {
+    const res = await window.vaultApi.getProjectNotesHistory(pid)
+    if (loadedId.value === pid && res.ok && res.data) {
+      notesHistory.value = res.data
+    }
+  } finally {
+    if (loadedId.value === pid) {
+      historyLoading.value = false
+    }
+  }
+}
+
+async function openSyncModal(mode: 'draft' | 'history'): Promise<void> {
+  const pid = loadedId.value
+  if (!pid) return
+  syncModalMode.value = mode
+  syncModalVisible.value = true
+  await loadNotesHistory(pid)
+}
+
+async function handleApplyDraft(forceOverwrite = false): Promise<void> {
+  const pid = loadedId.value
+  if (!pid) return
+  syncModalBusy.value = true
+  try {
+    const res = await window.vaultApi.applyProjectSyncDraft(pid, forceOverwrite)
+    if (loadedId.value !== pid) return
+    if (res.ok && res.data) {
+      applyExternalNotesUpdate(res.data)
+      syncModalVisible.value = false
+      emit('notify', { message: '已应用同步草稿（旧版正文已保留至历史快照）', type: 'success' })
+      await runSyncCheck(pid, false)
+    } else {
+      emit('notify', { message: res.message || '应用草稿失败', type: 'error' })
+    }
+  } finally {
+    syncModalBusy.value = false
+  }
+}
+
+async function handleDiscardDraft(ignoreCurrentChange: boolean): Promise<void> {
+  const pid = loadedId.value
+  if (!pid) return
+  syncModalBusy.value = true
+  try {
+    const res = await window.vaultApi.discardProjectSyncDraft(pid, ignoreCurrentChange)
+    if (loadedId.value !== pid) return
+    if (res.ok) {
+      syncModalVisible.value = false
+      emit('notify', {
+        message: ignoreCurrentChange ? '已忽略本次本地变更提示' : '已丢弃同步草稿',
+        type: 'info'
+      })
+      await runSyncCheck(pid, false)
+    } else {
+      emit('notify', { message: res.message || '操作失败', type: 'error' })
+    }
+  } finally {
+    syncModalBusy.value = false
+  }
+}
+
+async function handleRollbackHistory(historyId: string): Promise<void> {
+  const pid = loadedId.value
+  if (!pid) return
+  syncModalBusy.value = true
+  try {
+    const res = await window.vaultApi.rollbackProjectNotes(pid, historyId)
+    if (loadedId.value !== pid) return
+    if (res.ok && res.data) {
+      applyExternalNotesUpdate(res.data)
+      syncModalVisible.value = false
+      emit('notify', { message: '已恢复到所选历史版本', type: 'success' })
+      await runSyncCheck(pid, false)
+    } else {
+      emit('notify', { message: res.message || '恢复历史版本失败', type: 'error' })
+    }
+  } finally {
+    syncModalBusy.value = false
+  }
+}
+
+onBeforeUnmount(() => {
+  if (autosaveTimer) window.clearTimeout(autosaveTimer)
+  if (pathCheckTimer) window.clearTimeout(pathCheckTimer)
+  if (syncRunning.value && activeSyncRequestId) {
+    void window.vaultApi.cancelAiOptimize(activeSyncRequestId)
+  }
+  if (unlistenSyncProgress) {
+    unlistenSyncProgress()
+    unlistenSyncProgress = null
+  }
+})
 
 function formatFullTime(iso: string): string {
   const d = new Date(iso)
@@ -744,11 +1052,123 @@ function formatFullTime(iso: string): string {
 
         <!-- Markdown 其他说明 -->
         <div class="flex flex-col flex-1 min-h-[420px]">
-          <div class="flex items-center justify-between mb-2 px-0.5">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2 px-0.5">
             <span class="text-xs font-semibold text-slate-600 dark:text-slate-300">
               其他说明（Markdown，支持分栏预览、表格、待办、代码块与粘贴截图）
             </span>
-            <span class="text-[11px] text-slate-400">正文约 {{ plainCharCount }} 字</span>
+            <div class="flex items-center gap-2">
+              <button
+                v-if="canLocalSync"
+                type="button"
+                :disabled="syncRunning"
+                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800/80 bg-indigo-50/70 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-950/80 text-[11px] font-medium disabled:opacity-60 transition-colors"
+                title="扫描本地项目目录文档与 Git 动态，结合 MiniMax 增量更新说明"
+                @click="triggerProjectSync('manual')"
+              >
+                <Loader2 v-if="syncRunning" class="w-3 h-3 animate-spin" />
+                <Sparkles v-else class="w-3 h-3" />
+                <span>{{ syncRunning ? '同步中...' : '同步项目说明' }}</span>
+              </button>
+
+              <button
+                v-if="!project.isDeleted"
+                type="button"
+                class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                title="查看并恢复同步前的历史快照"
+                @click="openSyncModal('history')"
+              >
+                <History class="w-3 h-3" />
+                <span>历史版本</span>
+              </button>
+
+              <span class="text-[11px] text-slate-400">正文约 {{ plainCharCount }} 字</span>
+            </div>
+          </div>
+
+          <!-- MiniMax 本地项目变更感知提示条 -->
+          <div
+            v-if="syncRunning"
+            class="mb-2.5 px-3.5 py-2 rounded-xl border border-indigo-200 dark:border-indigo-800/80 bg-indigo-50/80 dark:bg-indigo-950/40 flex items-center justify-between gap-3 text-xs"
+          >
+            <div class="flex items-center gap-2 text-indigo-700 dark:text-indigo-300 min-w-0">
+              <Loader2 class="w-3.5 h-3.5 animate-spin shrink-0" />
+              <span class="truncate">{{ syncStatusText }}</span>
+            </div>
+            <button
+              type="button"
+              class="px-2 py-0.5 rounded-md border border-indigo-300 dark:border-indigo-700 text-[11px] text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 shrink-0"
+              @click="cancelProjectSync"
+            >
+              取消
+            </button>
+          </div>
+
+          <div
+            v-else-if="!project.isDeleted && syncCheck?.draft"
+            class="mb-2.5 px-3.5 py-2 rounded-xl border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/75 dark:bg-emerald-950/35 flex flex-wrap items-center justify-between gap-2 text-xs"
+          >
+            <div class="flex items-center gap-2 text-emerald-800 dark:text-emerald-200 min-w-0">
+              <Sparkles class="w-3.5 h-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              <span class="truncate">
+                <strong>待确认同步草稿：</strong>{{ syncCheck.draft.summary }}
+                <span v-if="syncCheck.draft.hasConflict" class="text-amber-600 dark:text-amber-300">
+                  （正文有新修改，建议对比后应用）
+                </span>
+              </span>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium"
+                @click="openSyncModal('draft')"
+              >
+                查看并应用
+              </button>
+              <button
+                type="button"
+                class="px-2 py-1 rounded-lg border border-emerald-200 dark:border-emerald-800 text-[11px] text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100/70 dark:hover:bg-emerald-900/40"
+                @click="handleDiscardDraft(true)"
+              >
+                放弃
+              </button>
+            </div>
+          </div>
+
+          <div
+            v-else-if="canLocalSync && syncCheck?.supported && syncCheck?.hasChanges"
+            class="mb-2.5 px-3.5 py-2 rounded-xl border border-sky-200 dark:border-sky-800/80 bg-sky-50/75 dark:bg-sky-950/35 flex flex-wrap items-center justify-between gap-2 text-xs"
+          >
+            <div class="flex items-center gap-2 text-sky-800 dark:text-sky-200 min-w-0">
+              <GitBranch class="w-3.5 h-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+              <span class="truncate">
+                <template v-if="syncCheck.neverSynced">
+                  检测到本地项目（{{ syncCheck.scannedFiles.length }} 个关键文件<template v-if="syncCheck.gitBranch"> · 分支 {{ syncCheck.gitBranch }}</template>），尚未执行过项目同步
+                </template>
+                <template v-else-if="syncCheck.newCommitsCount > 0">
+                  检测到本地项目新增 {{ syncCheck.newCommitsCount }} 条提交<template v-if="syncCheck.recentCommits[0]">（{{ syncCheck.recentCommits[0] }}）</template>
+                </template>
+                <template v-else>
+                  检测到本地项目文档或配置发生变化（{{ syncCheck.scannedFiles.slice(0, 3).join(', ') || '目录结构' }}）
+                </template>
+              </span>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-medium"
+                @click="triggerProjectSync('manual')"
+              >
+                <RefreshCw class="w-3 h-3" />
+                <span>立即同步</span>
+              </button>
+              <button
+                type="button"
+                class="px-2 py-1 rounded-lg border border-sky-200 dark:border-sky-800 text-[11px] text-sky-700 dark:text-sky-300 hover:bg-sky-100/70 dark:hover:bg-sky-900/40"
+                @click="handleDiscardDraft(true)"
+              >
+                忽略本次
+              </button>
+            </div>
           </div>
 
           <MarkdownEditor
@@ -773,6 +1193,23 @@ function formatFullTime(iso: string): string {
         <span>创建时间：{{ formatFullTime(project.createdAt) }}</span>
         <span>最后更新：{{ formatFullTime(project.updatedAt) }}</span>
       </footer>
+
+      <ProjectSyncModal
+        :visible="syncModalVisible"
+        :mode="syncModalMode"
+        :project-name="draft.name"
+        :current-md="draft.notesMd"
+        :draft="syncCheck?.draft || null"
+        :history="notesHistory"
+        :history-loading="historyLoading"
+        :busy="syncModalBusy"
+        @close="syncModalVisible = false"
+        @update:mode="syncModalMode = $event"
+        @apply-draft="handleApplyDraft"
+        @discard-draft="handleDiscardDraft"
+        @resync="syncModalVisible = false; triggerProjectSync('manual')"
+        @rollback="handleRollbackHistory"
+      />
     </template>
   </main>
 </template>

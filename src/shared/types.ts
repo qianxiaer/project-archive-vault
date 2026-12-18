@@ -125,11 +125,77 @@ export interface AiOptimizeResult {
   }
 }
 
+export type AiAutoSyncMode = 'manual' | 'draft' | 'apply'
+
+export interface AiAutoSyncConfig {
+  detectOnOpen: boolean
+  autoMode: AiAutoSyncMode
+  cooldownMinutes: number
+}
+
+export interface ProjectSyncDraft {
+  markdown: string
+  summary: string
+  scannedFiles: string[]
+  createdAt: string
+  hasConflict: boolean
+}
+
+export interface ProjectSyncCheckResult {
+  supported: boolean
+  reason?: string
+  hasChanges: boolean
+  neverSynced: boolean
+  isGitRepo: boolean
+  gitBranch?: string
+  gitHeadShort?: string
+  newCommitsCount: number
+  recentCommits: string[]
+  scannedFiles: string[]
+  currentFingerprint: string
+  lastSyncedAt?: string
+  cooldownRemainingSecs: number
+  draft?: ProjectSyncDraft
+}
+
+export interface ProjectSyncRunInput {
+  projectId: string
+  requestId: string
+  trigger: 'manual' | 'auto_draft' | 'auto_apply'
+  fastMode?: boolean
+}
+
+export interface ProjectSyncRunResult {
+  markdown: string
+  summary: string
+  scannedFiles: string[]
+  model: string
+  protectedSecretCount?: number
+  usage?: {
+    promptTokens?: number
+    completionTokens?: number
+    totalTokens?: number
+  }
+  applied: boolean
+  conflictDowngraded: boolean
+  project?: ProjectRecord
+}
+
+export interface ProjectNotesHistoryItem {
+  id: string
+  projectId: string
+  notesMd: string
+  source: string
+  summary: string
+  createdAt: string
+}
+
 export interface AppSettings {
   dataDir: string
   defaultDataDir: string
   theme: ThemeMode
   ai: AiPublicConfig
+  aiSync: AiAutoSyncConfig
 }
 
 export interface PathCheckResult {
@@ -292,12 +358,29 @@ export interface VaultApi {
   changeDataDir: (newDir: string, migrateExisting: boolean) => Promise<ActionResult<AppSettings>>
 
   saveAiConfig: (input: AiConfigUpdateInput) => Promise<ActionResult<AppSettings>>
+  saveAiSyncConfig: (input: AiAutoSyncConfig) => Promise<ActionResult<AppSettings>>
   testAiConnection: (
     override?: Partial<AiConfigUpdateInput>
   ) => Promise<ActionResult<{ model: string; reply: string }>>
   optimizeRichText: (input: AiOptimizeInput) => Promise<ActionResult<AiOptimizeResult>>
   cancelAiOptimize: (requestId: string) => Promise<void>
   onAiProgress: (listener: (progress: AiStreamProgress) => void) => () => void
+
+  checkProjectSync: (projectId: string) => Promise<ActionResult<ProjectSyncCheckResult>>
+  syncProjectNotes: (input: ProjectSyncRunInput) => Promise<ActionResult<ProjectSyncRunResult>>
+  applyProjectSyncDraft: (
+    projectId: string,
+    forceOverwrite?: boolean
+  ) => Promise<ActionResult<ProjectRecord>>
+  discardProjectSyncDraft: (
+    projectId: string,
+    ignoreCurrentChange: boolean
+  ) => Promise<ActionResult>
+  getProjectNotesHistory: (projectId: string) => Promise<ActionResult<ProjectNotesHistoryItem[]>>
+  rollbackProjectNotes: (
+    projectId: string,
+    historyId: string
+  ) => Promise<ActionResult<ProjectRecord>>
 
   getUpdateState: () => Promise<UpdateState>
   checkForUpdates: () => Promise<ActionResult<UpdateState>>

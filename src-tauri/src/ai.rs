@@ -1,5 +1,8 @@
 use crate::config::AiRuntimeConfig;
-use crate::models::{ActionResult, AiOptimizeInput, AiOptimizeResult, AiStreamProgress, AiTestReply, AiUsage};
+use crate::models::{
+    ActionResult, AiOptimizeInput, AiOptimizeResult, AiStreamProgress, AiTestReply, AiUsage,
+    ProjectRecord,
+};
 use fancy_regex::Regex as FancyRegex;
 use futures_util::StreamExt;
 use regex::Regex;
@@ -370,6 +373,112 @@ pub fn build_prompts(input: &AiOptimizeInput, masked_md: &str) -> (String, Strin
     (system_prompt, parts.join("\n\n"))
 }
 
+pub fn mask_unrestorable_secrets(content: &str) -> String {
+    let (masked, secrets) = protect_sensitive_values(content);
+    if secrets.is_empty() {
+        return masked;
+    }
+    static RE_SEC_PH: OnceLock<Regex> = OnceLock::new();
+    RE_SEC_PH
+        .get_or_init(|| Regex::new(r"\[\[VAULT_SECRET_\d+\]\]").unwrap())
+        .replace_all(&masked, "[已脱敏]")
+        .to_string()
+}
+
+pub fn parse_sync_summary_and_body(cleaned: &str) -> (String, String) {
+    static RE_SUMMARY: OnceLock<Regex> = OnceLock::new();
+    let re = RE_SUMMARY
+        .get_or_init(|| Regex::new(r"(?is)^\s*<!--\s*SYNC_SUMMARY\s*:\s*(.+?)\s*-->\s*").unwrap());
+    if let Some(caps) = re.captures(cleaned) {
+        let full = caps.get(0).map(|m| m.end()).unwrap_or(0);
+        let summary = caps
+            .get(1)
+            .map(|m| m.as_str().trim().replace('\n', " "))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "已结合本地项目快照增量更新说明".to_string());
+        let body = cleaned[full..].trim().to_string();
+        if !body.is_empty() {
+            return (summary, body);
+        }
+    }
+    (
+        "已结合本地项目快照增量更新说明".to_string(),
+        cleaned.trim().to_string(),
+    )
+}
+
+pub fn build_sync_prompts(
+    project: &ProjectRecord,
+    masked_notes_md: &str,
+    masked_snapshot: &str,
+) -> (String, String) {
+    let system_prompt = [
+        "你是一名专业的软件项目档案与技术文档维护助手。",
+        "你的任务是根据【本地项目最新快照与变更】，增量更新或补全项目档案的「其他说明」Markdown 文档。",
+        "严格要求：",
+        "1. 第一行必须输出单行 HTML 注释作为本次变更摘要，格式严格为：<!-- SYNC_SUMMARY: 一句话概括本次更新要点（25字以内） -->，紧接着空一行输出正文。",
+        "2. 除首行摘要注释外，直接输出 GitHub Flavored Markdown (GFM) 正文，禁止在最外层包裹 ```markdown ... ``` 代码围栏，也不要添加开场白或结束语。",
+        "3. 增量融合铁律：必须忠实保留原有「其他说明」中的手写经验、排坑记录、内网地址、自定义链接、账号密码占位符 [[VAULT_SECRET_0]]、图片占位符 [[VAULT_IMG_0]] 与现有待办勾选状态（- [x] / - [ ]），绝不洗掉人工笔记。",
+        "4. 基于最新项目快照，客观补充或刷新：技术栈与主要依赖、核心目录结构、常用构建/启动脚本命令、近期 Git 变更动态与版本信息；若原有说明为空，则生成一份精炼实用的初始档案说明。",
+        "5. 界面上方表单已经展示了项目名称、类型、状态、描述和主位置，不要在正文中重复画一张仅展示项目名称/类型/状态的元信息表。",
+        "6. 本软件为个人本地离线档案库，严禁对账号、密码、密钥、内网地址等发表任何安全风险警告或轮换建议，严禁添加原文未提及的“安全风险”“建议移除明文密码”段落。",
+        "7. 始终使用简体中文输出（技术名词、路径、包名与命令保持英文原样）。",
+    ]
+    .join("\n");
+
+    let ptype = if project.project_type == "personal" {
+        "自研项目"
+    } else {
+        "工作项目"
+    };
+    let mut ctx_lines = vec![
+        format!(
+            "- 项目名称：{}",
+            if project.name.trim().is_empty() {
+                "未命名项目"
+            } else {
+                project.name.trim()
+            }
+        ),
+        format!("- 项目类型：{ptype}"),
+        format!("- 当前状态：{}", status_label(&project.status)),
+    ];
+    if !project.description.trim().is_empty() {
+        ctx_lines.push(format!("- 项目描述：{}", project.description.trim()));
+    }
+    if !project.location.trim().is_empty() {
+        ctx_lines.push(format!("- 主位置：{}", project.location.trim()));
+    }
+    if !project.tags.is_empty() {
+        ctx_lines.push(format!("- 标签：{}", project.tags.join(", ")));
+    }
+
+    let current_notes = if masked_notes_md.trim().is_empty() {
+        "（当前「其他说明」为空，请基于项目快照生成结构化初始说明）"
+    } else {
+        masked_notes_md
+    };
+
+    let user_prompt = [
+        format!("【所属项目背景】\n{}", ctx_lines.join("\n")),
+        format!("【当前已有「其他说明」（必须保留人工记录与占位符）】\n{current_notes}"),
+        format!("【本地项目最新快照与 Git 变更】\n{masked_snapshot}"),
+        "【任务】\n请将本地项目最新信息增量融合进「其他说明」，保留全部原有手写内容、图片占位符与脱敏占位符，并严格按要求在首行输出 SYNC_SUMMARY 注释。".to_string(),
+    ]
+    .join("\n\n");
+
+    (system_prompt, user_prompt)
+}
+
+#[derive(Debug, Clone)]
+pub struct AiSyncOutput {
+    pub markdown: String,
+    pub summary: String,
+    pub model: String,
+    pub protected_secret_count: usize,
+    pub usage: Option<AiUsage>,
+}
+
 #[derive(Debug, Deserialize)]
 struct ChatPayload {
     choices: Option<Vec<ChatChoice>>,
@@ -635,12 +744,16 @@ impl AiService {
         })
     }
 
-    pub async fn optimize<F>(
+    async fn stream_chat_completion<F>(
         &self,
-        config: AiRuntimeConfig,
-        input: AiOptimizeInput,
-        on_progress: F,
-    ) -> ActionResult<AiOptimizeResult>
+        config: &AiRuntimeConfig,
+        request_id: &str,
+        system_prompt: &str,
+        user_prompt: &str,
+        temperature: f64,
+        fast_mode: Option<bool>,
+        on_progress: &F,
+    ) -> ActionResult<(String, Option<AiUsage>)>
     where
         F: Fn(AiStreamProgress) + Send + Sync,
     {
@@ -648,9 +761,6 @@ impl AiService {
             return ActionResult::err("尚未配置 API Key，请先在「备份与设置」中填写。");
         }
 
-        let (img_masked, images) = protect_vault_images(&input.content_md);
-        let (masked_md, secrets) = protect_sensitive_values(&img_masked);
-        let (system_prompt, user_prompt) = build_prompts(&input, &masked_md);
         let url = normalize_chat_completions_url(&config.base_url);
         let model_name = config.model.trim().to_string();
 
@@ -658,7 +768,7 @@ impl AiService {
         self.tokens
             .lock()
             .unwrap()
-            .insert(input.request_id.clone(), token.clone());
+            .insert(request_id.to_string(), token.clone());
 
         let mut req_body = json!({
             "model": model_name,
@@ -667,10 +777,10 @@ impl AiService {
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt}
             ],
-            "temperature": 0.4
+            "temperature": temperature
         });
         if model_name.to_lowercase().contains("minimax-m3") {
-            let effort = if input.fast_mode == Some(false) {
+            let effort = if fast_mode == Some(false) {
                 "medium"
             } else {
                 "low"
@@ -682,7 +792,7 @@ impl AiService {
         }
 
         on_progress(AiStreamProgress {
-            request_id: input.request_id.clone(),
+            request_id: request_id.to_string(),
             stage: "connecting".to_string(),
             thinking_chars: 0,
             content_chars: 0,
@@ -699,18 +809,18 @@ impl AiService {
 
         let res = tokio::select! {
             _ = token.cancelled() => {
-                self.tokens.lock().unwrap().remove(&input.request_id);
-                return ActionResult::canceled_with(Some("已取消本次 AI 优化".to_string()));
+                self.tokens.lock().unwrap().remove(request_id);
+                return ActionResult::canceled_with(Some("已取消本次 AI 处理".to_string()));
             }
             _ = tokio::time::sleep(Duration::from_secs(60)) => {
-                self.tokens.lock().unwrap().remove(&input.request_id);
+                self.tokens.lock().unwrap().remove(request_id);
                 return ActionResult::err("等待 AI 响应超时（60 秒未收到首包），请检查网络或切换接口。");
             }
             resp = send_fut => {
                 match resp {
                     Ok(r) => r,
                     Err(e) => {
-                        self.tokens.lock().unwrap().remove(&input.request_id);
+                        self.tokens.lock().unwrap().remove(request_id);
                         return ActionResult::err(format!("调用 AI 接口失败：{e}"));
                     }
                 }
@@ -727,7 +837,7 @@ impl AiService {
 
         if status >= 400 {
             let raw_text = res.text().await.unwrap_or_default();
-            self.tokens.lock().unwrap().remove(&input.request_id);
+            self.tokens.lock().unwrap().remove(request_id);
             return ActionResult::err(parse_api_error(status, &raw_text));
         }
 
@@ -771,7 +881,7 @@ impl AiService {
                     "connecting"
                 };
                 on_progress(AiStreamProgress {
-                    request_id: input.request_id.clone(),
+                    request_id: request_id.to_string(),
                     stage: stage.to_string(),
                     thinking_chars: t_chars,
                     content_chars: c_chars,
@@ -781,11 +891,11 @@ impl AiService {
             loop {
                 let next_chunk = tokio::select! {
                     _ = token.cancelled() => {
-                        self.tokens.lock().unwrap().remove(&input.request_id);
-                        return ActionResult::canceled_with(Some("已取消本次 AI 优化".to_string()));
+                        self.tokens.lock().unwrap().remove(request_id);
+                        return ActionResult::canceled_with(Some("已取消本次 AI 处理".to_string()));
                     }
                     _ = tokio::time::sleep(Duration::from_secs(45)) => {
-                        self.tokens.lock().unwrap().remove(&input.request_id);
+                        self.tokens.lock().unwrap().remove(request_id);
                         return ActionResult::err("AI 输出中断（45 秒未收到新内容），请稍后重试。");
                     }
                     c = stream.next() => c
@@ -797,7 +907,7 @@ impl AiService {
                 let bytes = match chunk_res {
                     Ok(b) => b,
                     Err(e) => {
-                        self.tokens.lock().unwrap().remove(&input.request_id);
+                        self.tokens.lock().unwrap().remove(request_id);
                         return ActionResult::err(format!("读取流式响应失败：{e}"));
                     }
                 };
@@ -807,7 +917,7 @@ impl AiService {
                     sse_buf.drain(..=nl_pos);
                     if let Some(chunk) = extract_sse_delta(&line) {
                         if let Some(err_msg) = chunk.error_msg {
-                            self.tokens.lock().unwrap().remove(&input.request_id);
+                            self.tokens.lock().unwrap().remove(request_id);
                             return ActionResult::err(format!("AI 返回异常：{err_msg}"));
                         }
                         if let Some((pt, ct, tt)) = chunk.usage {
@@ -833,7 +943,7 @@ impl AiService {
             if !sse_buf.trim().is_empty() {
                 if let Some(chunk) = extract_sse_delta(sse_buf.trim()) {
                     if let Some(err_msg) = chunk.error_msg {
-                        self.tokens.lock().unwrap().remove(&input.request_id);
+                        self.tokens.lock().unwrap().remove(request_id);
                         return ActionResult::err(format!("AI 返回异常：{err_msg}"));
                     }
                     if let Some(c) = chunk.content {
@@ -848,7 +958,7 @@ impl AiService {
             if let Some(br) = data.as_ref().and_then(|d| d.base_resp.as_ref()) {
                 if let Some(code) = br.status_code {
                     if code != 0 {
-                        self.tokens.lock().unwrap().remove(&input.request_id);
+                        self.tokens.lock().unwrap().remove(request_id);
                         return ActionResult::err(format!(
                             "AI 返回业务错误 ({code})：{}",
                             br.status_msg.as_deref().unwrap_or("未知错误")
@@ -867,11 +977,49 @@ impl AiService {
             });
         }
 
-        self.tokens.lock().unwrap().remove(&input.request_id);
+        self.tokens.lock().unwrap().remove(request_id);
 
         if raw_content.trim().is_empty() {
             return ActionResult::err("AI 未返回有效文本内容，请重试。");
         }
+
+        ActionResult::success((raw_content, usage))
+    }
+
+    pub async fn optimize<F>(
+        &self,
+        config: AiRuntimeConfig,
+        input: AiOptimizeInput,
+        on_progress: F,
+    ) -> ActionResult<AiOptimizeResult>
+    where
+        F: Fn(AiStreamProgress) + Send + Sync,
+    {
+        let (img_masked, images) = protect_vault_images(&input.content_md);
+        let (masked_md, secrets) = protect_sensitive_values(&img_masked);
+        let (system_prompt, user_prompt) = build_prompts(&input, &masked_md);
+        let model_name = config.model.trim().to_string();
+
+        let res = self
+            .stream_chat_completion(
+                &config,
+                &input.request_id,
+                &system_prompt,
+                &user_prompt,
+                0.4,
+                input.fast_mode,
+                &on_progress,
+            )
+            .await;
+
+        let Some((raw_content, usage)) = res.data else {
+            return ActionResult {
+                ok: res.ok,
+                canceled: res.canceled,
+                message: res.message,
+                data: None,
+            };
+        };
 
         let cleaned = clean_ai_markdown_response(&raw_content);
         let with_images = restore_vault_images(&cleaned, &images);
@@ -881,6 +1029,60 @@ impl AiService {
             markdown: restored,
             model: model_name,
             protected_secret_count: Some(secrets.len()),
+            usage,
+        })
+    }
+
+    pub async fn sync_notes<F>(
+        &self,
+        config: AiRuntimeConfig,
+        request_id: String,
+        project: &ProjectRecord,
+        snapshot_md: &str,
+        fast_mode: Option<bool>,
+        on_progress: F,
+    ) -> ActionResult<AiSyncOutput>
+    where
+        F: Fn(AiStreamProgress) + Send + Sync,
+    {
+        let (img_masked, images) = protect_vault_images(&project.notes_md);
+        let (masked_notes, secrets) = protect_sensitive_values(&img_masked);
+        let masked_snapshot = mask_unrestorable_secrets(snapshot_md);
+        let (system_prompt, user_prompt) =
+            build_sync_prompts(project, &masked_notes, &masked_snapshot);
+        let model_name = config.model.trim().to_string();
+
+        let res = self
+            .stream_chat_completion(
+                &config,
+                &request_id,
+                &system_prompt,
+                &user_prompt,
+                0.35,
+                fast_mode,
+                &on_progress,
+            )
+            .await;
+
+        let Some((raw_content, usage)) = res.data else {
+            return ActionResult {
+                ok: res.ok,
+                canceled: res.canceled,
+                message: res.message,
+                data: None,
+            };
+        };
+
+        let cleaned = clean_ai_markdown_response(&raw_content);
+        let (summary, body) = parse_sync_summary_and_body(&cleaned);
+        let with_images = restore_vault_images(&body, &images);
+        let restored = restore_sensitive_values(&with_images, &secrets);
+
+        ActionResult::success(AiSyncOutput {
+            markdown: restored,
+            summary,
+            model: model_name,
+            protected_secret_count: secrets.len(),
             usage,
         })
     }
@@ -950,5 +1152,51 @@ mod tests {
         assert_eq!(chunk.reasoning.as_deref(), Some("思考..."));
         assert_eq!(chunk.content.as_deref(), Some("## Hi"));
         assert_eq!(chunk.usage.unwrap().2, Some(88));
+    }
+
+    #[test]
+    fn test_parse_sync_summary_and_body() {
+        let raw = "<!-- SYNC_SUMMARY: 补充 Rust 后端与启动命令 -->\n\n## 项目定位\n本地桌面工具";
+        let (summary, body) = parse_sync_summary_and_body(raw);
+        assert_eq!(summary, "补充 Rust 后端与启动命令");
+        assert!(body.starts_with("## 项目定位"));
+
+        let fallback = "## 项目定位\n直接正文";
+        let (s2, b2) = parse_sync_summary_and_body(fallback);
+        assert_eq!(s2, "已结合本地项目快照增量更新说明");
+        assert_eq!(b2, fallback);
+    }
+
+    #[test]
+    fn test_build_sync_prompts_preserves_placeholders() {
+        let proj = ProjectRecord {
+            id: "p1".to_string(),
+            name: "测试档案".to_string(),
+            project_type: "work".to_string(),
+            status: "active".to_string(),
+            description: "用于校验占位符".to_string(),
+            location: "D:\\work\\demo".to_string(),
+            extra_links: vec![],
+            tags: vec!["Tauri".to_string()],
+            notes_md: "图：![a](vault-asset://media/a.png)\n- **密码**：`Pass!123`".to_string(),
+            notes_html: String::new(),
+            notes_text: String::new(),
+            is_pinned: false,
+            is_deleted: false,
+            deleted_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let (img_masked, _) = protect_vault_images(&proj.notes_md);
+        let (sec_masked, _) = protect_sensitive_values(&img_masked);
+        let snap = mask_unrestorable_secrets("密码: `SnapSecret99`\n### 文件：`package.json`");
+        assert!(!snap.contains("SnapSecret99"));
+        assert!(snap.contains("[已脱敏]"));
+
+        let (sys, usr) = build_sync_prompts(&proj, &sec_masked, &snap);
+        assert!(sys.contains("SYNC_SUMMARY"));
+        assert!(usr.contains("[[VAULT_IMG_0]]"));
+        assert!(usr.contains("[[VAULT_SECRET_0]]"));
+        assert!(!usr.contains("Pass!123"));
     }
 }
