@@ -21,6 +21,7 @@ import {
 } from 'lucide-vue-next'
 import type { ProjectNotesHistoryItem, ProjectSyncDraft } from '../../shared/types'
 import { renderSafeMarkdownPreview } from '../utils/markdownPreview'
+import { computeRichMarkdownDiff } from '../utils/richDiff'
 import { buildSplitDiffRows, computeLineDiff, type DiffLine } from '../utils/textDiff'
 
 const props = defineProps<{
@@ -46,7 +47,7 @@ const emit = defineEmits<{
 type DraftViewTab = 'diff' | 'compare' | 'preview' | 'source'
 
 const draftViewTab = ref<DraftViewTab>('diff')
-const diffLayout = ref<'unified' | 'split'>('unified')
+const diffLayout = ref<'rich' | 'unified' | 'split'>('rich')
 const diffShowFull = ref(false)
 const syncCompareScroll = ref(true)
 const isExpanded = ref(false)
@@ -99,6 +100,20 @@ const diffResult = computed(() => {
   }
   return computeLineDiff(props.currentMd || '', props.draft.markdown || '', 3)
 })
+
+const richDiff = computed(() => {
+  if (!props.draft) {
+    return computeRichMarkdownDiff('', '')
+  }
+  return computeRichMarkdownDiff(props.currentMd || '', props.draft.markdown || '')
+})
+
+function handleRichDiffClick(event: MouseEvent): void {
+  const target = event.target as HTMLElement | null
+  if (target?.closest('[data-rich-expand]')) {
+    diffShowFull.value = true
+  }
+}
 
 const splitFullRows = computed(() => buildSplitDiffRows(diffResult.value.allLines))
 
@@ -388,7 +403,21 @@ function handleApplyClick(): void {
               >
                 -{{ diffResult.removedCount }} 行删除
               </span>
-              <span class="text-slate-400 hidden sm:inline">
+              <span
+                v-if="diffLayout === 'rich'"
+                class="hidden sm:inline-flex items-center gap-2 text-slate-500 dark:text-slate-400"
+              >
+                <span class="inline-flex items-center gap-1">
+                  <span class="w-2 h-2 rounded-full bg-emerald-500" />绿框新增
+                </span>
+                <span class="inline-flex items-center gap-1">
+                  <span class="w-2 h-2 rounded-full bg-rose-500" />红线删除
+                </span>
+                <span class="inline-flex items-center gap-1">
+                  <span class="w-2 h-2 rounded-full bg-indigo-500" />蓝标修改
+                </span>
+              </span>
+              <span v-else class="text-slate-400 hidden sm:inline">
                 （类似 Git Diff，高亮显示具体增删行与行内修改片段）
               </span>
             </div>
@@ -407,7 +436,7 @@ function handleApplyClick(): void {
                   "
                   @click="diffShowFull = false"
                 >
-                  仅看变更 (±3行)
+                  {{ diffLayout === 'rich' ? '仅看变更' : '仅看变更 (±3行)' }}
                 </button>
                 <button
                   type="button"
@@ -430,13 +459,25 @@ function handleApplyClick(): void {
                   type="button"
                   class="px-2 py-0.5 rounded transition-colors"
                   :class="
+                    diffLayout === 'rich'
+                      ? 'bg-white dark:bg-slate-700 text-indigo-600 dark:text-indigo-300 font-medium shadow-sm'
+                      : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
+                  "
+                  @click="diffLayout = 'rich'"
+                >
+                  视图对比
+                </button>
+                <button
+                  type="button"
+                  class="px-2 py-0.5 rounded transition-colors"
+                  :class="
                     diffLayout === 'unified'
                       ? 'bg-white dark:bg-slate-700 text-slate-800 dark:text-slate-100 font-medium shadow-sm'
                       : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
                   "
                   @click="diffLayout = 'unified'"
                 >
-                  单栏 Unified
+                  源码单栏
                 </button>
                 <button
                   type="button"
@@ -448,7 +489,7 @@ function handleApplyClick(): void {
                   "
                   @click="diffLayout = 'split'"
                 >
-                  左右 Split
+                  源码左右
                 </button>
               </div>
             </div>
@@ -489,6 +530,18 @@ function handleApplyClick(): void {
               >
                 <Check class="w-6 h-6 text-emerald-500" />
                 <span>建议内容与当前正文完全一致，未检测到文本变更</span>
+              </div>
+
+              <!-- Rich 渲染视图对比 -->
+              <div
+                v-else-if="diffLayout === 'rich'"
+                class="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden"
+                @click="handleRichDiffClick"
+              >
+                <div
+                  class="vault-md-preview vault-md-preview--modal vault-rich-diff max-w-4xl mx-auto"
+                  v-html="diffShowFull ? richDiff.fullHtml : richDiff.html"
+                />
               </div>
 
               <!-- Unified Diff -->
