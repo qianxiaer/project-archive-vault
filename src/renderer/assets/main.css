@@ -227,6 +227,16 @@
   border-top-color: #334155;
 }
 
+.vault-md-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 0.85rem 0;
+}
+
+.vault-md-table-wrap > table {
+  margin: 0;
+}
+
 .vault-md-preview table {
   border-collapse: collapse;
   width: 100%;
@@ -240,7 +250,15 @@
   border: 1px solid #cbd5e1;
   padding: 0.5rem 0.75rem;
   vertical-align: top;
-  min-width: 70px;
+  min-width: 88px;
+}
+
+.vault-md-preview th:first-child,
+.vault-md-preview td:first-child {
+  min-width: 108px;
+  white-space: normal;
+  word-break: keep-all;
+  overflow-wrap: break-word;
 }
 
 .dark .vault-md-preview th,
@@ -256,4 +274,41 @@
 
 .dark .vault-md-preview th {
   background: #1e293b;
+}
+
+/* 弹窗内部紧凑预览修饰样式 */
+.vault-md-preview.vault-md-preview--modal {
+  padding: 1rem 1.25rem 2rem;
+  font-size: 0.875rem;
+  line-height: 1.7;
+}
+
+.vault-md-preview.vault-md-preview--modal h1 {
+  font-size: 1.35rem;
+  margin-top: 0.9rem;
+  margin-bottom: 0.55rem;
+}
+
+.vault-md-preview.vault-md-preview--modal h2 {
+  font-size: 1.15rem;
+  margin-top: 0.95rem;
+  margin-bottom: 0.45rem;
+}
+
+.vault-md-preview.vault-md-preview--modal h3 {
+  font-size: 1rem;
+  margin-top: 0.8rem;
+  margin-bottom: 0.35rem;
+}
+
+.vault-md-preview.vault-md-preview--modal th,
+.vault-md-preview.vault-md-preview--modal td {
+  font-size: 0.8125rem;
+  line-height: 1.6;
+  padding: 0.45rem 0.7rem;
+}
+
+.vault-md-preview.vault-md-preview--modal th:first-child,
+.vault-md-preview.vault-md-preview--modal td:first-child {
+  min-width: 112px;
 }

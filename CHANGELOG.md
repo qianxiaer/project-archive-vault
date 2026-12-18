@@ -1,5 +1,19 @@
 # 更新日志
 
+## v2.7.1
+
+### 主要更新
+
+- **优化同步审阅弹窗排版并新增类 Git Diff 变更对比视图**：
+  - 新增纯前端轻量 Diff 引擎（`textDiff.ts`），支持行级增删对比（`computeLineDiff`）与行内修改片段高亮（`computeInlineSegments`），默认按 `±3` 行上下文折叠呈现标准 `@@ -x,y +a,b @@` 变更块，并支持切换「仅看变更 / 显示全文」与「单栏 Unified / 左右 Split」。
+  - 重构审阅弹窗（`ProjectSyncModal.vue`），非空档案默认直接展示「变更对比」，对比与双栏模式下放宽至宽屏尺寸并支持右上角一键全屏切换；「新旧预览」去掉固定高度限制改为左右双栏撑满高度与比例同步滚动。
+  - 统一复用主编辑器预览样式（`.vault-md-preview.vault-md-preview--modal`），并在 `markdownPreview.ts` 为所有表格自动包裹 `.vault-md-table-wrap` 横向滚动容器与首列防断字最小宽度（`108px`），彻底解决审阅弹窗内表格首列竖排挤压与排版不一致的问题。
+
+### 安装说明
+
+- **轻量热更新（推荐）**：已安装 `v2.7.0` 的客户端（`minShellVersion: 2.7.0`）可在右下角更新卡片点击「一键热更新」秒级生效，无需重新安装安装包。
+- **全量安装包**：首次安装或从 `v2.6.x` 及更早版本升级请下载 `ProjectArchiveVault-Setup-2.7.1-x64.exe`（Windows）或 `ProjectArchiveVault-2.7.1-arm64.dmg` / `x64.dmg`（macOS）。
+
 ## v2.7.0
 
 ### 主要更新
