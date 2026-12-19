@@ -469,8 +469,191 @@ struct DbState {
     conn: Connection,
 }
 
+/// 备份导入替换前校验暂存数据库：完整性检查 + projects 必需列校验，
+/// 并在暂存副本上跑一遍结构迁移（补 notes_md、建缺失表），不兼容的库
+/// 在碰到现有数据库之前就被拒绝。返回未删除项目数。
+pub fn validate_import_database(db_path: &Path) -> Result<usize, String> {
+    if !db_path.is_file() {
+        return Err("无效的备份包：未找到 archive.db 文件".to_string());
+    }
+    let conn = Connection::open(db_path).map_err(|e| format!("无效的数据库文件: {e}"))?;
+
+    // 完整性检查：integrity_check 正常时只返回一行 "ok"
+    let integrity: Vec<String> = {
+        let mut stmt = conn
+            .prepare("PRAGMA integrity_check")
+            .map_err(|e| format!("校验备份数据库完整性失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("校验备份数据库完整性失败: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("校验备份数据库完整性失败: {e}"))?);
+        }
+        out
+    };
+    if integrity.len() != 1 || integrity[0] != "ok" {
+        return Err(format!(
+            "无效的备份包：数据库完整性检查未通过（{}）",
+            integrity.first().cloned().unwrap_or_default()
+        ));
+    }
+
+    // 必需列校验（notes_md 为后加列，迁移可补齐，不在此列）
+    let columns: HashSet<String> = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(projects)")
+            .map_err(|e| format!("检查备份数据库字段失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| format!("检查备份数据库字段失败: {e}"))?;
+        let mut out = HashSet::new();
+        for row in rows {
+            out.insert(row.map_err(|e| format!("检查备份数据库字段失败: {e}"))?);
+        }
+        out
+    };
+    const REQUIRED_COLUMNS: &[&str] = &[
+        "id",
+        "name",
+        "type",
+        "status",
+        "description",
+        "location",
+        "extra_links",
+        "tags",
+        "notes_html",
+        "notes_text",
+        "is_pinned",
+        "is_deleted",
+        "deleted_at",
+        "created_at",
+        "updated_at",
+    ];
+    let missing: Vec<&str> = REQUIRED_COLUMNS
+        .iter()
+        .filter(|c| !columns.contains(*c))
+        .copied()
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "无效的备份包：projects 表缺少必需字段 {}",
+            missing.join(", ")
+        ));
+    }
+
+    // 计数失败必须报错，不能吞错后继续替换现有数据库
+    let active_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM projects WHERE is_deleted = 0",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("读取备份数据库项目数失败: {e}"))?;
+    if active_cnt < 0 {
+        return Err("无效的备份包：项目计数异常".to_string());
+    }
+
+    // 在暂存副本上完成结构迁移，迁移失败同样在替换前拒绝
+    init_schema_and_seed(&conn)?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(|e| format!("整理备份数据库失败: {e}"))?;
+
+    Ok(active_cnt as usize)
+}
+
 pub struct VaultDatabase {
     state: Mutex<DbState>,
+}
+
+fn reopen_database(db_path: &Path) -> Result<Connection, String> {
+    let conn = Connection::open(db_path).map_err(|e| format!("打开数据库失败: {e}"))?;
+    configure_connection(&conn)?;
+    init_schema_and_seed(&conn)?;
+    Ok(conn)
+}
+
+/// 把暂存附件逐个 rename 到附件目录；同名旧附件先 rename 到回滚目录，
+/// 任何一步失败时已移动/已备份的清单都记录在 moved_new / backed_up 中供回滚。
+fn install_staged_attachments(
+    staged_dir: &Path,
+    attachments_dir: &Path,
+    rollback_dir: &Path,
+    moved_new: &mut Vec<PathBuf>,
+    backed_up: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(staged_dir).map_err(|e| format!("读取暂存附件失败: {e}"))?;
+    let mut staged_files: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("读取暂存附件失败: {e}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("读取暂存附件失败: {e}"))?;
+        if !file_type.is_file() {
+            return Err("无效的备份包：暂存附件不是普通文件".to_string());
+        }
+        staged_files.push(entry.path());
+    }
+
+    // 先预检目标：同名目标是目录时在移动任何文件之前就失败
+    for staged_path in &staged_files {
+        let name = staged_path
+            .file_name()
+            .ok_or_else(|| "无效的备份包：附件文件名不合法".to_string())?;
+        let dest = attachments_dir.join(name);
+        if let Ok(meta) = fs::symlink_metadata(&dest) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                return Err(format!(
+                    "恢复附件失败：目标位置存在同名目录 {}",
+                    name.to_string_lossy()
+                ));
+            }
+        }
+    }
+
+    if staged_files.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(rollback_dir).map_err(|e| format!("创建导入回滚目录失败: {e}"))?;
+
+    for staged_path in &staged_files {
+        let name = staged_path
+            .file_name()
+            .ok_or_else(|| "无效的备份包：附件文件名不合法".to_string())?;
+        let dest = attachments_dir.join(name);
+        if fs::symlink_metadata(&dest).is_ok() {
+            let backup_path = rollback_dir.join(name);
+            fs::rename(&dest, &backup_path).map_err(|e| format!("备份现有附件失败: {e}"))?;
+            backed_up.push((backup_path, dest.clone()));
+        }
+        fs::rename(staged_path, &dest).map_err(|e| format!("恢复附件失败: {e}"))?;
+        moved_new.push(dest);
+    }
+    Ok(())
+}
+
+/// 回滚附件安装：删除已装入的新附件，把备份的旧附件 rename 回原位。
+fn rollback_attachments(
+    moved_new: &[PathBuf],
+    backed_up: &[(PathBuf, PathBuf)],
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    for dest in moved_new {
+        if let Err(e) = fs::remove_file(dest) {
+            if dest.exists() {
+                errors.push(format!("移除导入的附件 {} 失败: {e}", dest.display()));
+            }
+        }
+    }
+    for (backup_path, dest) in backed_up {
+        if dest.exists() {
+            let _ = fs::remove_file(dest);
+        }
+        if let Err(e) = fs::rename(backup_path, dest) {
+            errors.push(format!("恢复原附件 {} 失败: {e}", dest.display()));
+        }
+    }
+    errors
 }
 
 impl VaultDatabase {
@@ -505,36 +688,142 @@ impl VaultDatabase {
         let _ = guard.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
 
-    /// Windows 下文件被 SQLite 连接锁定时，先释放旧句柄再原子替换数据库文件并重新打开
+    /// Windows 下文件被 SQLite 连接锁定时，先释放旧句柄再原子替换数据库文件并重新打开。
+    /// 替换失败时回滚到旧库，绝不把空内存库留在连接里。
     pub fn replace_database_file(&self, new_db_tmp: &Path, target_dir: &Path) -> Result<(), String> {
+        self.replace_database_and_attachments(new_db_tmp, None, target_dir)
+    }
+
+    /// 数据库与暂存附件一起切换：附件先全部落入暂存目录（导入侧完成），
+    /// 这里在同一把锁内安装附件并替换数据库，任一步失败都回滚
+    /// 旧附件与旧数据库，连接始终恢复为可用的旧库。
+    pub fn replace_database_and_attachments(
+        &self,
+        new_db_tmp: &Path,
+        staged_attachments: Option<&Path>,
+        target_dir: &Path,
+    ) -> Result<(), String> {
         fs::create_dir_all(target_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
+        let attachments_dir = target_dir.join("attachments");
+        fs::create_dir_all(&attachments_dir).map_err(|e| format!("创建附件目录失败: {e}"))?;
+
         let mut guard = self.state.lock().unwrap();
-        let _ = guard.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        // 先切换为临时内存库以关闭对磁盘 archive.db 的文件句柄锁定
-        guard.conn = Connection::open_in_memory()
-            .map_err(|e| format!("临时释放数据库句柄失败: {e}"))?;
+        // checkpoint 失败在动任何文件之前报错，旧连接保持可用
+        guard
+            .conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| format!("整理现有数据库失败: {e}"))?;
 
+        let old_data_dir = guard.data_dir.clone();
+        let old_db_path = old_data_dir.join("archive.db");
         let current_db_path = target_dir.join("archive.db");
-        if current_db_path.exists() {
-            let stamp = Utc::now().format("%Y%m%d%H%M%S").to_string();
-            let bak_path = target_dir.join(format!("archive.db.bak_{stamp}"));
-            let _ = fs::copy(&current_db_path, bak_path);
+        let had_current = current_db_path.exists();
+        let stamp = Utc::now().format("%Y%m%d%H%M%S").to_string();
+        let suffix: String = Uuid::new_v4().simple().to_string().chars().take(8).collect();
+        let bak_path = target_dir.join(format!("archive.db.bak_{stamp}_{suffix}"));
+        let rollback_dir = target_dir.join(format!(".import-rollback-{}", Uuid::new_v4().simple()));
+
+        let mut moved_new: Vec<PathBuf> = Vec::new();
+        let mut backed_up: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut old_moved_to_bak = false;
+        let mut new_installed = false;
+
+        let attempt = (|| -> Result<Connection, String> {
+            // 先切换为临时内存库以关闭对磁盘 archive.db 的文件句柄锁定；
+            // 打开失败时赋值不发生，旧连接原样保留。
+            guard.conn = Connection::open_in_memory()
+                .map_err(|e| format!("临时释放数据库句柄失败: {e}"))?;
+
+            if let Some(staged) = staged_attachments {
+                install_staged_attachments(
+                    staged,
+                    &attachments_dir,
+                    &rollback_dir,
+                    &mut moved_new,
+                    &mut backed_up,
+                )?;
+            }
+
+            if had_current {
+                fs::rename(&current_db_path, &bak_path)
+                    .map_err(|e| format!("备份现有数据库失败: {e}"))?;
+                old_moved_to_bak = true;
+            }
+
+            // 清理 WAL 伴生文件，防止旧 WAL 重放污染新导入的数据库
+            for name in ["archive.db-wal", "archive.db-shm"] {
+                let side = target_dir.join(name);
+                if side.exists() {
+                    fs::remove_file(&side)
+                        .map_err(|e| format!("清理旧数据库伴生文件失败: {e}"))?;
+                }
+            }
+
+            fs::rename(new_db_tmp, &current_db_path)
+                .map_err(|e| format!("替换数据库文件失败: {e}"))?;
+            new_installed = true;
+
+            let conn = Connection::open(&current_db_path)
+                .map_err(|e| format!("重新打开数据库失败: {e}"))?;
+            configure_connection(&conn)?;
+            init_schema_and_seed(&conn)?;
+            Ok(conn)
+        })();
+
+        match attempt {
+            Ok(conn) => {
+                guard.data_dir = target_dir.to_path_buf();
+                guard.conn = conn;
+                drop(guard);
+                // 成功后删除被覆盖旧附件的回滚副本（.bak 数据库备份保留）
+                let _ = fs::remove_dir_all(&rollback_dir);
+                Ok(())
+            }
+            Err(err) => {
+                let mut rollback_errors = rollback_attachments(&moved_new, &backed_up);
+
+                // 关闭临时/新连接，恢复旧数据库文件
+                match Connection::open_in_memory() {
+                    Ok(conn) => guard.conn = conn,
+                    Err(e) => rollback_errors.push(format!("释放数据库句柄失败: {e}")),
+                }
+                if new_installed {
+                    if let Err(e) = fs::remove_file(&current_db_path) {
+                        if current_db_path.exists() {
+                            rollback_errors.push(format!("移除导入的数据库失败: {e}"));
+                        }
+                    }
+                    for name in ["archive.db-wal", "archive.db-shm"] {
+                        let _ = fs::remove_file(target_dir.join(name));
+                    }
+                }
+                if old_moved_to_bak {
+                    if let Err(e) = fs::rename(&bak_path, &current_db_path) {
+                        rollback_errors.push(format!("恢复原数据库文件失败: {e}"));
+                    }
+                }
+
+                // 无论如何把连接恢复为旧库，绝不停留在空内存库
+                match reopen_database(&old_db_path) {
+                    Ok(conn) => {
+                        guard.data_dir = old_data_dir;
+                        guard.conn = conn;
+                    }
+                    Err(e) => rollback_errors.push(format!("重新打开原数据库失败: {e}")),
+                }
+                drop(guard);
+                let _ = fs::remove_dir_all(&rollback_dir);
+
+                if rollback_errors.is_empty() {
+                    Err(err)
+                } else {
+                    Err(format!(
+                        "{err}；回滚时另有错误：{}",
+                        rollback_errors.join("；")
+                    ))
+                }
+            }
         }
-
-        // 清理 WAL 伴生文件，防止旧 WAL 重放污染新导入的数据库
-        let _ = fs::remove_file(target_dir.join("archive.db-wal"));
-        let _ = fs::remove_file(target_dir.join("archive.db-shm"));
-
-        fs::rename(new_db_tmp, &current_db_path)
-            .map_err(|e| format!("替换数据库文件失败: {e}"))?;
-
-        let conn =
-            Connection::open(&current_db_path).map_err(|e| format!("重新打开数据库失败: {e}"))?;
-        configure_connection(&conn)?;
-        init_schema_and_seed(&conn)?;
-        guard.data_dir = target_dir.to_path_buf();
-        guard.conn = conn;
-        Ok(())
     }
 
     pub fn get_data_dir(&self) -> PathBuf {

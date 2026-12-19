@@ -52,6 +52,12 @@ let stopUpdateListener: (() => void) | null = null
 let stopWindowMaxListener: (() => void) | null = null
 let stopWindowCloseListener: (() => void) | null = null
 let isClosingWindow = false
+const initError = ref('')
+const initRetrying = ref(false)
+// 请求序号：只应用最新一次请求的结果，旧响应不得覆盖新筛选/新详情
+let loadAllSeq = 0
+let dashboardSeq = 0
+let detailSeq = 0
 
 const isUpdateBannerVisible = computed(() => {
   const s = updateState.value
@@ -98,29 +104,57 @@ const confirmState = reactive<{
 
 const availableTags = computed(() => stats.value.tags.map((t) => t.name))
 
-async function refreshDashboard(): Promise<void> {
+async function refreshDashboard(): Promise<boolean> {
+  const seq = ++dashboardSeq
   dashboardLoading.value = true
   try {
-    dashboardData.value = await window.vaultApi.getDashboardData()
+    const dash = await window.vaultApi.getDashboardData()
+    if (seq !== dashboardSeq) return true
+    dashboardData.value = dash
+    return true
+  } catch (err) {
+    if (seq === dashboardSeq) {
+      showToast(`加载总览失败：${String(err)}`, 'error')
+    }
+    return false
   } finally {
-    dashboardLoading.value = false
+    if (seq === dashboardSeq) {
+      dashboardLoading.value = false
+    }
   }
 }
 
-async function loadSelectedDetail(id: string | null): Promise<void> {
+async function loadSelectedDetail(
+  id: string | null,
+  isCurrent?: () => boolean
+): Promise<boolean> {
+  const seq = ++detailSeq
+  const stillCurrent = () => seq === detailSeq && (!isCurrent || isCurrent())
   if (!id) {
     selectedId.value = null
     selectedProject.value = null
-    return
+    return true
   }
+  const prevId = selectedId.value
+  const prevProject = selectedProject.value
   selectedId.value = id
-  const detail = await window.vaultApi.getProject(id)
-  if (selectedId.value === id) {
+  try {
+    const detail = await window.vaultApi.getProject(id)
+    if (!stillCurrent()) return true
     selectedProject.value = detail
+    return true
+  } catch (err) {
+    if (!stillCurrent()) return true
+    // 加载失败回滚高亮与详情，避免侧栏/列表与详情不一致
+    selectedId.value = prevId
+    selectedProject.value = prevProject
+    showToast(`加载项目详情失败：${String(err)}`, 'error')
+    return false
   }
 }
 
-async function loadAll(preferredId?: string | null): Promise<void> {
+async function loadAll(preferredId?: string | null): Promise<boolean> {
+  const seq = ++loadAllSeq
   loading.value = true
   try {
     const needDash = viewMode.value === 'dashboard'
@@ -129,6 +163,7 @@ async function loadAll(preferredId?: string | null): Promise<void> {
       window.vaultApi.getStats(),
       needDash ? window.vaultApi.getDashboardData() : Promise.resolve(dashboardData.value)
     ])
+    if (seq !== loadAllSeq) return true
     projects.value = list
     stats.value = st
     if (needDash && dash) {
@@ -138,21 +173,63 @@ async function loadAll(preferredId?: string | null): Promise<void> {
     const targetId = preferredId !== undefined ? preferredId : selectedId.value
     const matched = targetId ? list.find((p) => p.id === targetId) : undefined
     const nextId = matched ? matched.id : list[0]?.id ?? null
-    await loadSelectedDetail(nextId)
+    return await loadSelectedDetail(nextId, () => seq === loadAllSeq)
+  } catch (err) {
+    if (seq === loadAllSeq) {
+      showToast(`加载项目列表失败：${String(err)}`, 'error')
+    }
+    return false
   } finally {
-    loading.value = false
+    if (seq === loadAllSeq) {
+      loading.value = false
+    }
   }
 }
 
+// 导航前保存：失败时提示并停留在当前页，不静默卡死
+async function flushSaveOrNotify(): Promise<boolean> {
+  try {
+    const ok = await projectDetailRef.value?.flushSave()
+    if (ok === false) {
+      showToast('保存失败，已停留在当前页面，请重试', 'error')
+      return false
+    }
+    return true
+  } catch (err) {
+    showToast(`保存失败，已停留在当前页面：${String(err)}`, 'error')
+    return false
+  }
+}
+
+interface NavSnapshot {
+  viewMode: 'dashboard' | 'workspace'
+  focusMode: boolean
+  filter: ProjectFilter
+}
+
+function snapshotNav(): NavSnapshot {
+  return { viewMode: viewMode.value, focusMode: focusMode.value, filter: { ...filter } }
+}
+
+function restoreNav(snap: NavSnapshot): void {
+  viewMode.value = snap.viewMode
+  focusMode.value = snap.focusMode
+  Object.assign(filter, snap.filter)
+}
+
 async function selectDashboard(): Promise<void> {
-  await projectDetailRef.value?.flushSave()
+  if (!(await flushSaveOrNotify())) return
+  const snap = snapshotNav()
   focusMode.value = false
   viewMode.value = 'dashboard'
-  void refreshDashboard()
+  if (!(await refreshDashboard())) {
+    restoreNav(snap)
+  }
 }
 
 async function selectScope(scope: ProjectFilter['scope']): Promise<void> {
-  await projectDetailRef.value?.flushSave()
+  if (!(await flushSaveOrNotify())) return
+  const snap = snapshotNav()
   viewMode.value = 'workspace'
   filter.scope = scope
   if (scope === 'trash') {
@@ -162,32 +239,44 @@ async function selectScope(scope: ProjectFilter['scope']): Promise<void> {
     filter.status = 'all'
     filter.tag = ''
   }
-  await loadAll(null)
+  if (!(await loadAll(null))) {
+    restoreNav(snap)
+  }
 }
 
 async function selectStatus(status: ProjectStatus | 'all'): Promise<void> {
-  await projectDetailRef.value?.flushSave()
+  if (!(await flushSaveOrNotify())) return
+  const snap = snapshotNav()
   viewMode.value = 'workspace'
   if (filter.scope === 'trash') filter.scope = 'all'
   filter.status = status
-  await loadAll(null)
+  if (!(await loadAll(null))) {
+    restoreNav(snap)
+  }
 }
 
 async function selectTag(tag: string): Promise<void> {
-  await projectDetailRef.value?.flushSave()
+  if (!(await flushSaveOrNotify())) return
+  const snap = snapshotNav()
   viewMode.value = 'workspace'
   if (filter.scope === 'trash') filter.scope = 'all'
   filter.tag = tag
-  await loadAll(null)
+  if (!(await loadAll(null))) {
+    restoreNav(snap)
+  }
 }
 
 async function openProjectFromDashboard(id: string): Promise<void> {
+  if (!(await flushSaveOrNotify())) return
+  const snap = snapshotNav()
   filter.scope = 'all'
   filter.status = 'all'
   filter.tag = ''
   filter.keyword = ''
   viewMode.value = 'workspace'
-  await loadAll(id)
+  if (!(await loadAll(id))) {
+    restoreNav(snap)
+  }
 }
 
 async function openLocationFromDashboard(target: string): Promise<void> {
@@ -207,18 +296,22 @@ function onKeywordChange(kw: string): void {
 }
 
 function onSortByChange(sortBy: 'updatedAt' | 'createdAt' | 'name'): void {
+  const prev = filter.sortBy
   filter.sortBy = sortBy
-  void loadAll()
+  void loadAll().then((ok) => {
+    if (!ok) filter.sortBy = prev
+  })
 }
 
 async function selectProject(id: string): Promise<void> {
   if (selectedId.value === id && selectedProject.value?.id === id) return
-  await projectDetailRef.value?.flushSave()
+  if (!(await flushSaveOrNotify())) return
   await loadSelectedDetail(id)
 }
 
 async function createProject(): Promise<void> {
-  await projectDetailRef.value?.flushSave()
+  if (!(await flushSaveOrNotify())) return
+  const snap = snapshotNav()
   viewMode.value = 'workspace'
   if (filter.scope === 'trash') {
     filter.scope = 'all'
@@ -226,13 +319,23 @@ async function createProject(): Promise<void> {
     filter.tag = ''
   }
   const initialType = filter.scope === 'personal' ? 'personal' : 'work'
-  const created = await window.vaultApi.createProject({
-    name: '新建项目档案',
-    type: initialType,
-    status: 'active'
-  })
-  await loadAll(created.id)
-  showToast('已创建新档案', 'success')
+  let created: ProjectRecord
+  try {
+    created = await window.vaultApi.createProject({
+      name: '新建项目档案',
+      type: initialType,
+      status: 'active'
+    })
+  } catch (err) {
+    restoreNav(snap)
+    showToast(`创建项目失败：${String(err)}`, 'error')
+    return
+  }
+  if (await loadAll(created.id)) {
+    showToast('已创建新档案', 'success')
+  } else {
+    showToast('已创建新档案，但列表刷新失败', 'error')
+  }
 }
 
 async function onProjectSaved(updated: ProjectRecord): Promise<void> {
@@ -332,8 +435,8 @@ function handleGlobalKeydown(e: KeyboardEvent): void {
     }
   } else if (key === 's') {
     e.preventDefault()
-    void projectDetailRef.value?.flushSave().then(() => {
-      showToast('已保存', 'success', 1500)
+    void flushSaveOrNotify().then((ok) => {
+      if (ok) showToast('已保存', 'success', 1500)
     })
   }
 }
@@ -428,21 +531,69 @@ function handleCloseWindow(): void {
   void performSafeClose()
 }
 
-onMounted(async () => {
-  const [loadedSettings, initialUpdate, maxState] = await Promise.all([
+// 首屏数据加载：单个接口失败不阻断其余初始化，失败汇总到 initError 供重试
+async function loadInitialData(): Promise<void> {
+  const failures: string[] = []
+
+  const [settingsRes, updateRes, maxRes] = await Promise.allSettled([
     window.vaultApi.getSettings(),
     window.vaultApi.getUpdateState(),
     window.vaultApi.isWindowMaximized?.() ?? Promise.resolve(false)
   ])
-  settings.value = loadedSettings
-  updateState.value = initialUpdate
-  isMaximized.value = Boolean(maxState)
-  initTheme(loadedSettings.theme)
+  if (settingsRes.status === 'fulfilled') {
+    settings.value = settingsRes.value
+    initTheme(settingsRes.value.theme)
+  } else {
+    failures.push('设置')
+    initTheme('system')
+  }
+  if (updateRes.status === 'fulfilled') {
+    updateState.value = updateRes.value
+  } else {
+    failures.push('更新状态')
+  }
+  if (maxRes.status === 'fulfilled') {
+    isMaximized.value = Boolean(maxRes.value)
+  }
 
-  // 主题就绪并完成首帧绘制后显示主窗口并上报热更启动心跳
-  await nextTick()
-  void window.vaultApi.showWindow?.()
-  void window.vaultApi.confirmHotUpdateBoot?.()
+  // 默认首屏为数据总览大屏，仅加载统计与大屏聚合数据
+  const [statsRes, dashRes] = await Promise.allSettled([
+    window.vaultApi.getStats(),
+    window.vaultApi.getDashboardData()
+  ])
+  if (statsRes.status === 'fulfilled') {
+    stats.value = statsRes.value
+  } else {
+    failures.push('统计数据')
+  }
+  if (dashRes.status === 'fulfilled') {
+    dashboardData.value = dashRes.value
+  } else {
+    failures.push('总览数据')
+  }
+
+  initError.value = failures.length
+    ? `部分数据加载失败（${failures.join('、')}），请检查后重试`
+    : ''
+}
+
+async function retryInitialData(): Promise<void> {
+  if (initRetrying.value) return
+  initRetrying.value = true
+  try {
+    await loadInitialData()
+    if (!initError.value) {
+      showToast('数据加载成功', 'success')
+    }
+  } finally {
+    initRetrying.value = false
+  }
+}
+
+onMounted(async () => {
+  // 关键初始化先行注册：快捷键、关闭监听、更新监听不被数据接口失败阻断
+  window.addEventListener('keydown', handleGlobalKeydown)
+  window.addEventListener('beforeunload', handleBeforeUnload)
 
   stopWindowMaxListener =
     window.vaultApi.onWindowMaximizedChange?.((next) => {
@@ -454,24 +605,28 @@ onMounted(async () => {
       void performSafeClose()
     }) ?? null
 
-  stopUpdateListener = window.vaultApi.onUpdateState((next) => {
-    updateState.value = next
-    if (next.status === 'available' && next.latestVersion && lastAlertedUpdateVer !== next.latestVersion) {
-      lastAlertedUpdateVer = next.latestVersion
-      updateBannerDismissed.value = false
-    }
-  })
+  try {
+    stopUpdateListener = window.vaultApi.onUpdateState((next) => {
+      updateState.value = next
+      if (next.status === 'available' && next.latestVersion && lastAlertedUpdateVer !== next.latestVersion) {
+        lastAlertedUpdateVer = next.latestVersion
+        updateBannerDismissed.value = false
+      }
+    })
+  } catch {
+    stopUpdateListener = null
+  }
 
-  // 默认首屏为数据总览大屏，仅加载统计与大屏聚合数据，进入工作台后再按需拉取项目列表
-  const [st, dash] = await Promise.all([
-    window.vaultApi.getStats(),
-    window.vaultApi.getDashboardData()
-  ])
-  stats.value = st
-  dashboardData.value = dash
-
-  window.addEventListener('keydown', handleGlobalKeydown)
-  window.addEventListener('beforeunload', handleBeforeUnload)
+  try {
+    await loadInitialData()
+  } catch (err) {
+    initError.value = `初始化失败：${String(err)}，请重试`
+  } finally {
+    // 无论数据是否加载成功都显示窗口并上报热更启动心跳，避免窗口不出现
+    await nextTick()
+    void window.vaultApi.showWindow?.()
+    void window.vaultApi.confirmHotUpdateBoot?.()
+  }
 })
 
 onBeforeUnmount(() => {
@@ -539,6 +694,21 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </header>
+
+    <div
+      v-if="initError"
+      class="shrink-0 flex items-center justify-between gap-3 px-4 py-2 bg-rose-50 dark:bg-rose-950/60 border-b border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300"
+    >
+      <span>{{ initError }}</span>
+      <button
+        type="button"
+        class="shrink-0 px-2.5 py-1 rounded-md bg-rose-600 text-white hover:bg-rose-500 disabled:opacity-50 transition-colors"
+        :disabled="initRetrying"
+        @click="retryInitialData"
+      >
+        {{ initRetrying ? '重试中...' : '重试' }}
+      </button>
+    </div>
 
     <div class="flex-1 min-h-0 flex overflow-hidden">
       <!-- 左栏导航 -->

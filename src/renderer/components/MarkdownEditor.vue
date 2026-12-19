@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { marked } from 'marked'
-import DOMPurify from 'dompurify'
+import { Marked } from 'marked'
 import {
   Bold,
   Check,
@@ -35,6 +34,7 @@ import {
   ZoomOut
 } from 'lucide-vue-next'
 import type { AiOptimizeMode, AiProjectContext } from '../../shared/types'
+import { sanitizeMarkdownHtml, stripNonCheckboxInputs } from '../utils/markdownPreview'
 
 type ViewMode = 'split' | 'source' | 'preview'
 
@@ -59,10 +59,21 @@ const emit = defineEmits<{
   (e: 'notify', payload: { message: string; type: 'success' | 'error' | 'info' }): void
 }>()
 
-// 扩展 marked 支持 ==高亮== 语法，自动避开代码块与行内代码
-marked.use({
+// 待渲染任务项的源码行号队列：渲染 checkbox 时按序注入 data-task-line，
+// 点击时按行号回写源码，避免用 DOM 序号与源码正则计数对齐而错位
+let taskLineQueue: number[] = []
+
+// 独立 Marked 实例（支持 ==高亮== 语法），避免污染全局 marked 单例
+const mdParser = new Marked({
   gfm: true,
   breaks: true,
+  renderer: {
+    checkbox({ checked }) {
+      const line = taskLineQueue.shift()
+      const lineAttr = line !== undefined && line >= 0 ? ` data-task-line="${line}"` : ''
+      return `<input ${checked ? 'checked="" ' : ''}disabled="" type="checkbox"${lineAttr}> `
+    }
+  },
   extensions: [
     {
       name: 'highlight',
@@ -140,6 +151,101 @@ function handleGlobalKeydown(e: KeyboardEvent): void {
 
 window.addEventListener('keydown', handleGlobalKeydown)
 
+interface MdTokenLike {
+  type: string
+  raw?: string
+  task?: boolean
+  items?: MdTokenLike[]
+  tokens?: MdTokenLike[]
+}
+
+const BLOCK_LEAF_TOKEN_TYPES = new Set([
+  'paragraph',
+  'heading',
+  'code',
+  'html',
+  'table',
+  'hr',
+  'space',
+  'def'
+])
+
+// 按 lexer token 树顺序定位每个任务项在源码中的行号（0 起）。
+// 代码块/注释/原始 HTML 中的 "- [ ]" 不是任务 token，不会进入队列；
+// 引用块、有序列表（1. / 1)）、嵌套列表的任务项都能定位到真实行。
+// 定位失败时记 -1，渲染出的 checkbox 不带行号、不可勾选，宁可不改也不改错。
+function collectTaskSourceLines(tokens: MdTokenLike[], rawMd: string): number[] {
+  const src = rawMd.replace(/\r\n?/g, '\n')
+  const lines: number[] = []
+  let cursor = 0
+
+  const lineAt = (idx: number): number => src.slice(0, idx).split('\n').length - 1
+  const locate = (needle: string): number => (needle ? src.indexOf(needle, cursor) : -1)
+
+  // 跳过一整个块级 token，避免其内部与任务行相同的文本被后续任务误匹配
+  function advancePastBlock(raw: string): void {
+    if (!raw) return
+    const idx = locate(raw)
+    if (idx !== -1) {
+      cursor = idx + raw.length
+      return
+    }
+    // 引用块子 token 的 raw 已去掉 "> " 前缀：按相同行数跳过源码行
+    const first = raw.split('\n')[0].trimStart()
+    const firstIdx = locate(first)
+    if (firstIdx === -1) return
+    const lineCount = raw.replace(/\n$/, '').split('\n').length
+    let pos = src.lastIndexOf('\n', firstIdx - 1) + 1
+    for (let i = 0; i < lineCount; i += 1) {
+      const nl = src.indexOf('\n', pos)
+      if (nl === -1) {
+        pos = src.length
+        break
+      }
+      pos = nl + 1
+    }
+    cursor = Math.max(cursor, pos)
+  }
+
+  function walk(list: MdTokenLike[]): void {
+    for (const token of list) {
+      if (token.type === 'list' && token.items) {
+        const first = (token.raw || '').split('\n')[0].trimStart()
+        const idx = locate(first)
+        if (idx !== -1) cursor = idx
+        for (const item of token.items) {
+          walkItem(item)
+        }
+      } else if (token.type === 'blockquote' && token.tokens) {
+        const first = (token.raw || '').split('\n')[0]
+        const idx = locate(first)
+        if (idx !== -1) cursor = idx
+        walk(token.tokens)
+      } else if (BLOCK_LEAF_TOKEN_TYPES.has(token.type)) {
+        advancePastBlock(token.raw || '')
+      }
+      // 行内 token（text/checkbox/link 等）不移动 cursor
+    }
+  }
+
+  function walkItem(item: MdTokenLike): void {
+    const needle = (item.raw || '').split('\n')[0].trimStart()
+    const idx = locate(needle)
+    if (item.task) {
+      lines.push(idx === -1 ? -1 : lineAt(idx))
+    }
+    if (idx !== -1) {
+      cursor = idx + needle.length
+    }
+    if (item.tokens) {
+      walk(item.tokens)
+    }
+  }
+
+  walk(tokens)
+  return lines
+}
+
 function renderMarkdownWithMetadata(
   rawMd: string,
   options: { assignHeadingIds: boolean; allowTaskToggle: boolean }
@@ -149,18 +255,23 @@ function renderMarkdownWithMetadata(
     return { html: '', toc: [] }
   }
 
-  const parsedHtml = marked.parse(md, { async: false }) as string
-  const sanitized = DOMPurify.sanitize(parsedHtml, {
-    ADD_TAGS: ['input', 'mark', 'u'],
-    ADD_ATTR: ['type', 'checked', 'disabled'],
-    ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|tel|vault-asset|file):|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i
-  })
+  const tokens = mdParser.lexer(md)
+  taskLineQueue = collectTaskSourceLines(tokens as unknown as MdTokenLike[], md)
+  let parsedHtml: string
+  try {
+    parsedHtml = mdParser.parser(tokens) as string
+  } finally {
+    taskLineQueue = []
+  }
+  // 与预览共用收紧后的白名单（见 utils/markdownPreview.ts）
+  const sanitized = sanitizeMarkdownHtml(parsedHtml)
 
   if (typeof DOMParser === 'undefined') {
     return { html: sanitized, toc: [] }
   }
 
   const doc = new DOMParser().parseFromString(sanitized, 'text/html')
+  stripNonCheckboxInputs(doc.body)
   const toc: TocItem[] = []
 
   const headings = doc.body.querySelectorAll('h1, h2, h3')
@@ -176,15 +287,13 @@ function renderMarkdownWithMetadata(
     }
   })
 
-  let taskIdx = 0
   const checkboxes = doc.body.querySelectorAll('input[type="checkbox"]')
   checkboxes.forEach((box) => {
     const inputEl = box as HTMLInputElement
     const li = inputEl.closest('li')
     const checked = inputEl.hasAttribute('checked')
-    inputEl.setAttribute('data-task-index', String(taskIdx))
-    taskIdx += 1
-    if (options.allowTaskToggle) {
+    // 只有带源码行号的任务 checkbox 可勾选；原始 HTML checkbox 一律禁用，避免错位回写
+    if (options.allowTaskToggle && inputEl.hasAttribute('data-task-line')) {
       inputEl.removeAttribute('disabled')
     } else {
       inputEl.setAttribute('disabled', 'true')
@@ -401,33 +510,17 @@ function syncScroll(from: 'source' | 'preview'): void {
 }
 
 // 点击预览区交互：待办勾选同步回源码 + 链接安全打开
-function toggleNthMarkdownTask(md: string, targetIdx: number): string | null {
+// 按渲染时注入的源码行号定位任务行（支持引用块前缀、有序列表 1. / 1) 与嵌套缩进）
+function toggleMarkdownTaskAtLine(md: string, lineIdx: number): string | null {
   const lines = md.split('\n')
-  let inFence = false
-  let currentIdx = 0
-  let changed = false
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const trimmed = lines[i].trimStart()
-    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
-      inFence = !inFence
-      continue
-    }
-    if (inFence) continue
-
-    const match = /^(\s*(?:[-*+]|\d+\.)\s+\[)([ xX])(\]\s+.*)$/.exec(lines[i])
-    if (!match) continue
-
-    if (currentIdx === targetIdx) {
-      const nextMark = match[2].toLowerCase() === 'x' ? ' ' : 'x'
-      lines[i] = `${match[1]}${nextMark}${match[3]}`
-      changed = true
-      break
-    }
-    currentIdx += 1
-  }
-
-  return changed ? lines.join('\n') : null
+  if (lineIdx < 0 || lineIdx >= lines.length) return null
+  const match = /^(\s*(?:>\s*)*\s*(?:[-*+]|\d{1,9}[.)])\s+\[)([ xX])(\](?:\s.*)?)$/.exec(
+    lines[lineIdx]
+  )
+  if (!match) return null
+  const nextMark = match[2].toLowerCase() === 'x' ? ' ' : 'x'
+  lines[lineIdx] = `${match[1]}${nextMark}${match[3]}`
+  return lines.join('\n')
 }
 
 function handlePreviewClick(e: MouseEvent): void {
@@ -435,13 +528,14 @@ function handlePreviewClick(e: MouseEvent): void {
   if (!target) return
 
   if (target instanceof HTMLInputElement && target.type === 'checkbox') {
+    // 阻止浏览器先行翻转勾选状态，统一以源码回写后的重渲染为准
+    e.preventDefault()
     if (props.editable === false) {
-      e.preventDefault()
       return
     }
-    const idxAttr = target.getAttribute('data-task-index')
-    if (idxAttr !== null) {
-      const nextMd = toggleNthMarkdownTask(props.modelValue || '', Number(idxAttr))
+    const lineAttr = target.getAttribute('data-task-line')
+    if (lineAttr !== null) {
+      const nextMd = toggleMarkdownTaskAtLine(props.modelValue || '', Number(lineAttr))
       if (nextMd !== null) {
         emit('update:modelValue', nextMd)
       }
@@ -452,11 +546,62 @@ function handlePreviewClick(e: MouseEvent): void {
   const anchor = target.closest('a')
   if (anchor) {
     e.preventDefault()
-    const href = anchor.getAttribute('href')
+    const href = (anchor.getAttribute('href') || '').trim()
     if (href) {
-      void window.vaultApi.openLocation(href)
+      void openPreviewLink(href)
     }
   }
+}
+
+const EXECUTABLE_LINK_EXT =
+  /\.(exe|bat|cmd|com|scr|msi|ps1|vbs|vbe|js|jse|wsf|wsh|jar|lnk|dll|app|dmg|pkg|sh|bash|zsh|command|scpt|reg|hta|cpl|inf|url)(?:[?#].*)?$/i
+
+// 预览链接分类打开：网页/邮件/电话正常打开；锚点站内滚动；
+// UNC 与可执行文件拒绝；本地路径需用户确认。避免文档里的链接
+// 一次点击就触发 SMB 访问或启动本地程序。
+async function openPreviewLink(href: string): Promise<void> {
+  const notify = (message: string, type: 'error' | 'info') => emit('notify', { message, type })
+
+  if (href.startsWith('#')) {
+    let id = href.slice(1)
+    try {
+      id = decodeURIComponent(id)
+    } catch {
+      // 锚点含非法转义时按原文查找
+    }
+    const el = id ? previewRef.value?.querySelector(`#${CSS.escape(id)}`) : null
+    el?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    return
+  }
+
+  if (/^(https?|mailto|tel):/i.test(href)) {
+    const res = await window.vaultApi.openLocation(href)
+    if (!res.ok) notify(res.message || '无法打开链接', 'error')
+    return
+  }
+
+  if (/^vault-asset:/i.test(href)) {
+    notify('附件链接不支持直接打开，可双击图片放大查看', 'info')
+    return
+  }
+
+  // UNC / 协议相对地址：可能触发 SMB 凭据泄漏或远程程序启动，直接拒绝
+  if (href.startsWith('\\\\') || href.startsWith('//')) {
+    notify('出于安全原因，已拒绝打开网络共享（UNC）链接', 'error')
+    return
+  }
+
+  if (EXECUTABLE_LINK_EXT.test(href)) {
+    notify('出于安全原因，已拒绝打开可执行文件链接', 'error')
+    return
+  }
+
+  // 其余视为本地路径（盘符/绝对/相对/file:）：确认后才交给系统打开
+  const localPath = href.replace(/^file:\/\//i, '')
+  const confirmed = window.confirm(`该链接指向本地路径：\n${localPath}\n\n确定要打开吗？`)
+  if (!confirmed) return
+  const res = await window.vaultApi.openLocation(localPath)
+  if (!res.ok) notify(res.message || '无法打开该路径', 'error')
 }
 
 function handlePreviewDblClick(e: MouseEvent): void {
@@ -776,6 +921,9 @@ const aiPreviewMeta = ref<{ model: string; tokens?: number; protectedSecretCount
 const aiErrorMsg = ref('')
 const aiCapturedMd = ref('')
 const aiCapturedRange = ref<{ from: number; to: number } | null>(null)
+// 生成时捕获的文档标识与全文快照，应用前比对，防止结果落到错误/已变更文档
+const aiCapturedDocId = ref<string | null>(null)
+const aiCapturedFullMd = ref('')
 let activeAiRequestId = ''
 let unlistenAiProgress: (() => void) | null = null
 
@@ -820,6 +968,8 @@ function ensureAiProgressListener(): void {
 
 function captureCurrentContext(): void {
   const value = props.modelValue || ''
+  aiCapturedDocId.value = props.docId ?? null
+  aiCapturedFullMd.value = value
   const ta = textareaRef.value
   if (ta && effectiveMode.value !== 'preview' && ta.selectionStart !== ta.selectionEnd) {
     aiScope.value = 'selection'
@@ -860,7 +1010,9 @@ async function runAiOptimize(modeOverride?: AiOptimizeMode): Promise<void> {
   }
 
   ensureAiProgressListener()
-  activeAiRequestId = `ai-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+  const requestId = `ai-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+  const requestDocId = props.docId ?? null
+  activeAiRequestId = requestId
   aiLoading.value = true
   aiStage.value = 'connecting'
   aiThinkingChars.value = 0
@@ -871,7 +1023,7 @@ async function runAiOptimize(modeOverride?: AiOptimizeMode): Promise<void> {
 
   try {
     const res = await window.vaultApi.optimizeRichText({
-      requestId: activeAiRequestId,
+      requestId,
       mode: aiMode.value,
       scope: aiScope.value,
       contentMd: aiCapturedMd.value,
@@ -879,6 +1031,11 @@ async function runAiOptimize(modeOverride?: AiOptimizeMode): Promise<void> {
       projectContext: props.projectContext,
       fastMode: aiFastMode.value
     })
+    // 旧请求（已停止/已被新请求取代/已切换文档）的结果一律丢弃，
+    // 不写预览、不报错、不关新请求的 loading
+    if (requestId !== activeAiRequestId || requestDocId !== (props.docId ?? null)) {
+      return
+    }
     if (res.canceled) {
       aiErrorMsg.value = '已取消生成'
       return
@@ -894,22 +1051,56 @@ async function runAiOptimize(modeOverride?: AiOptimizeMode): Promise<void> {
       protectedSecretCount: res.data.protectedSecretCount
     }
   } catch (err) {
-    aiErrorMsg.value = `调用失败：${String(err)}`
+    if (requestId === activeAiRequestId && requestDocId === (props.docId ?? null)) {
+      aiErrorMsg.value = `调用失败：${String(err)}`
+    }
   } finally {
-    aiLoading.value = false
+    if (requestId === activeAiRequestId) {
+      aiLoading.value = false
+    }
   }
 }
 
 async function stopAiOptimize(): Promise<void> {
-  if (activeAiRequestId) {
-    await window.vaultApi.cancelAiOptimize(activeAiRequestId)
-  }
+  const requestId = activeAiRequestId
+  // 先作废当前请求：之后旧请求即使 resolve 也会被丢弃，
+  // 且用户可立即发起新请求，不会被旧请求的 finally 关掉 loading
+  activeAiRequestId = ''
   aiLoading.value = false
+  if (requestId) {
+    await window.vaultApi.cancelAiOptimize(requestId)
+  }
 }
 
 function applyAiResult(strategy: 'replace' | 'append'): void {
   if (!aiPreviewMd.value) return
   const value = props.modelValue || ''
+  // 文档已切换：结果属于旧文档，禁止应用
+  if (aiCapturedDocId.value !== (props.docId ?? null)) {
+    aiErrorMsg.value = '文档已切换，AI 结果已失效，请重新生成'
+    emit('notify', { message: '文档已切换，AI 结果已失效，请重新生成', type: 'error' })
+    return
+  }
+  if (strategy === 'replace') {
+    // 生成期间文档被编辑过：整篇替换会覆盖新编辑，选区偏移也可能失效
+    if (aiScope.value === 'selection' && aiCapturedRange.value) {
+      const { from, to } = aiCapturedRange.value
+      if (
+        from < 0 ||
+        to > value.length ||
+        from > to ||
+        value.slice(from, to) !== aiCapturedMd.value
+      ) {
+        aiErrorMsg.value = '生成期间文档已变更，选区位置失效，请重新生成后再应用'
+        emit('notify', { message: '生成期间文档已变更，请重新生成后再应用', type: 'error' })
+        return
+      }
+    } else if (value !== aiCapturedFullMd.value) {
+      aiErrorMsg.value = '生成期间文档已变更，整篇替换会覆盖新编辑，请重新生成或改用「追加到文末」'
+      emit('notify', { message: '生成期间文档已变更，请重新生成或改用追加', type: 'error' })
+      return
+    }
+  }
   if (strategy === 'append') {
     const joined = value.trim()
       ? `${value.replace(/\s+$/, '')}\n\n---\n\n${aiPreviewMd.value}`
@@ -1009,6 +1200,11 @@ onBeforeUnmount(() => {
   if (unlistenAiProgress) {
     unlistenAiProgress()
     unlistenAiProgress = null
+  }
+  if (activeAiRequestId) {
+    const requestId = activeAiRequestId
+    activeAiRequestId = ''
+    void window.vaultApi.cancelAiOptimize(requestId)
   }
 })
 </script>

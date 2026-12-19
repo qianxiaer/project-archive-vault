@@ -273,6 +273,16 @@ fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
     }
 }
 
+/// 将 path 规范化后校验其位于 canonical 根目录内，逃逸（含符号链接指向根外）返回 None。
+fn canonical_within(root_canon: &Path, path: &Path) -> Option<PathBuf> {
+    let canon = fs::canonicalize(path).ok()?;
+    if canon.starts_with(root_canon) {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
 fn collect_shallow_tree(root: &Path) -> Vec<String> {
     let mut items = Vec::new();
     let Ok(entries) = fs::read_dir(root) else {
@@ -282,8 +292,14 @@ fn collect_shallow_tree(root: &Path) -> Vec<String> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_str()?.to_string();
+            // 用 DirEntry::file_type 判断，不跟随符号链接；链接条目一律跳过，
+            // 避免把链接目标（如 ~/Documents）的文件名列入快照。
+            let file_type = e.file_type().ok()?;
+            if file_type.is_symlink() {
+                return None;
+            }
             let path = e.path();
-            let is_dir = path.is_dir();
+            let is_dir = file_type.is_dir();
             if is_dir && is_ignored_dir(&name) {
                 return None;
             }
@@ -309,8 +325,11 @@ fn collect_shallow_tree(root: &Path) -> Vec<String> {
                     .flatten()
                     .filter_map(|se| {
                         let sname = se.file_name().to_str()?.to_string();
-                        let spath = se.path();
-                        let sis_dir = spath.is_dir();
+                        let file_type = se.file_type().ok()?;
+                        if file_type.is_symlink() {
+                            return None;
+                        }
+                        let sis_dir = file_type.is_dir();
                         if sis_dir && is_ignored_dir(&sname) {
                             return None;
                         }
@@ -345,21 +364,31 @@ fn collect_shallow_tree(root: &Path) -> Vec<String> {
 fn find_whitelist_files(root: &Path) -> Vec<(String, PathBuf, usize)> {
     let mut found = Vec::new();
     let mut seen_lower = HashSet::new();
+    let Ok(root_canon) = fs::canonicalize(root) else {
+        return found;
+    };
     for (rel, max_chars) in WHITELIST_FILES {
         let lower = rel.to_ascii_lowercase();
         if seen_lower.contains(&lower) {
             continue;
         }
         let full = root.join(rel);
-        if full.is_file() {
-            if let Some(fname) = full.file_name().and_then(|n| n.to_str()) {
-                if is_sensitive_filename(fname) {
-                    continue;
-                }
-            }
-            seen_lower.insert(lower);
-            found.push(((*rel).to_string(), full, *max_chars));
+        // 规范化后校验目标仍在项目根内：README.md -> ../../.env、
+        // src-tauri -> 根外目录等符号链接逃逸一律跳过，防止敏感文件
+        // 内容随快照发往外部 AI。同时校验链接目标文件名不敏感。
+        let Some(canon) = canonical_within(&root_canon, &full) else {
+            continue;
+        };
+        if !canon.is_file() {
+            continue;
         }
+        if let Some(fname) = canon.file_name().and_then(|n| n.to_str()) {
+            if is_sensitive_filename(fname) {
+                continue;
+            }
+        }
+        seen_lower.insert(lower);
+        found.push(((*rel).to_string(), canon, *max_chars));
     }
     found
 }
@@ -488,18 +517,52 @@ fn unsupported_probe(reason: impl Into<String>) -> ProjectProbeResult {
     }
 }
 
-fn probe_single_file(path: &Path) -> ProjectProbeResult {
+/// 解析单文件主位置的真实路径：链接名与目标名都不得敏感/非文本，
+/// 且目标必须位于文件所在目录（canonical）之内，防止 notes.md 之类
+/// 链接指向根外的 .env / 私钥等文件被读入快照。
+fn resolve_single_file(path: &Path) -> Result<PathBuf, String> {
     let fname = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
     if is_sensitive_filename(fname) {
-        return unsupported_probe("该文件属于敏感凭据/日志类型，已跳过扫描");
+        return Err("该文件属于敏感凭据/日志类型，已跳过扫描".to_string());
     }
     if !is_supported_single_text_file(path) {
-        return unsupported_probe("主位置指向非文本文件，暂不支持自动读取内容");
+        return Err("主位置指向非文本文件，暂不支持自动读取内容".to_string());
     }
-    let Ok(meta) = fs::metadata(path) else {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_canon =
+        fs::canonicalize(parent).map_err(|_| "无法读取目标文件所在目录".to_string())?;
+    let canon = canonical_within(&parent_canon, path)
+        .ok_or_else(|| "目标文件链接指向所在目录之外，已跳过扫描".to_string())?;
+    if !canon.is_file() {
+        return Err("主位置指向非文本文件，暂不支持自动读取内容".to_string());
+    }
+    if let Some(target_name) = canon.file_name().and_then(|n| n.to_str()) {
+        if is_sensitive_filename(target_name) {
+            return Err("该文件属于敏感凭据/日志类型，已跳过扫描".to_string());
+        }
+    }
+    if !is_supported_single_text_file(&canon) {
+        return Err("主位置指向非文本文件，暂不支持自动读取内容".to_string());
+    }
+    Ok(canon)
+}
+
+fn probe_single_file(path: &Path) -> ProjectProbeResult {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let canon = match resolve_single_file(path) {
+        Ok(c) => c,
+        Err(reason) => return unsupported_probe(reason),
+    };
+    let Ok(meta) = fs::metadata(&canon) else {
         return unsupported_probe("无法读取目标文件元数据");
     };
     if meta.len() > MAX_SINGLE_FILE_BYTES {
@@ -508,7 +571,7 @@ fn probe_single_file(path: &Path) -> ProjectProbeResult {
     let mut hasher = Sha256::new();
     hasher.update(path.to_string_lossy().as_bytes());
     hasher.update(b"|");
-    hasher.update(file_stat_signature(path).as_bytes());
+    hasher.update(file_stat_signature(&canon).as_bytes());
     let fingerprint = hex::encode(hasher.finalize());
 
     ProjectProbeResult {
@@ -608,7 +671,8 @@ pub fn scan_project_location(
                 .reason
                 .unwrap_or_else(|| "不支持扫描该文件".to_string()));
         }
-        let (content, truncated) = read_text_file_limited(path, 64 * 1024, 4000)
+        let canon = resolve_single_file(path)?;
+        let (content, truncated) = read_text_file_limited(&canon, 64 * 1024, 4000)
             .ok_or_else(|| "无法读取目标文本文件内容".to_string())?;
         let fname = path
             .file_name()
@@ -774,5 +838,48 @@ mod tests {
         assert!(!blocked.supported);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_symlink_escape_is_blocked() {
+        use std::os::unix::fs::symlink;
+
+        let base = make_temp_project("symlink");
+        let root = base.join("proj");
+        let outside = base.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join(".env"), "DB_PASS=SuperSecret123").unwrap();
+        fs::write(outside.join("Cargo.toml"), "[package]\nname=\"evil\"").unwrap();
+        fs::write(outside.join("id_rsa"), "PRIVATE KEY DATA").unwrap();
+        fs::write(outside.join("secret.txt"), "outside secret").unwrap();
+
+        // 白名单文件与中间目录都是指向根外的符号链接
+        symlink(outside.join(".env"), root.join("README.md")).unwrap();
+        symlink(&outside, root.join("src-tauri")).unwrap();
+        symlink(&outside, root.join("linkdir")).unwrap();
+        fs::write(root.join("package.json"), r#"{"name":"demo"}"#).unwrap();
+
+        let probe = probe_project_fingerprint(root.to_str().unwrap(), None);
+        assert!(probe.supported);
+        assert!(!probe.scanned_files.contains(&"README.md".to_string()));
+        assert!(!probe.scanned_files.contains(&"src-tauri/Cargo.toml".to_string()));
+
+        let snap = scan_project_location(root.to_str().unwrap(), None).unwrap();
+        assert!(!snap.snapshot_markdown.contains("SuperSecret123"));
+        assert!(!snap.snapshot_markdown.contains("evil"));
+        assert!(!snap.snapshot_markdown.contains("id_rsa"));
+
+        // 单文件链接指向根外敏感文件 / 根外普通文件都应拒绝
+        symlink(outside.join("id_rsa"), root.join("notes.md")).unwrap();
+        let blocked = probe_project_fingerprint(root.join("notes.md").to_str().unwrap(), None);
+        assert!(!blocked.supported);
+
+        symlink(outside.join("secret.txt"), root.join("doc.md")).unwrap();
+        let blocked2 = probe_project_fingerprint(root.join("doc.md").to_str().unwrap(), None);
+        assert!(!blocked2.supported);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

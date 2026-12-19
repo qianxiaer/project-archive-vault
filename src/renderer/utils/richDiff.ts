@@ -1,5 +1,10 @@
 import DOMPurify from 'dompurify'
-import { renderSafeMarkdownPreview } from './markdownPreview'
+import {
+  MARKDOWN_ALLOWED_ATTR,
+  MARKDOWN_ALLOWED_TAGS,
+  MARKDOWN_ALLOWED_URI_REGEXP,
+  renderSafeMarkdownPreview
+} from './markdownPreview'
 import { computeLineDiff } from './textDiff'
 
 export interface RichDiffResult {
@@ -22,11 +27,15 @@ function escapeHtml(text: string): string {
 }
 
 function sanitizeDiffHtml(rawHtml: string): string {
+  // 与 Markdown 预览共用收紧后的白名单。额外放行的 class / data-rich-expand
+  // 只来自 diff 代码自身生成的标记：用户内容在进入 diff 前已由
+  // renderSafeMarkdownPreview 净化并剥掉 class，不会被原文借道注入。
   return DOMPurify.sanitize(rawHtml, {
-    ADD_TAGS: ['del', 'ins', 'input', 'mark', 'u'],
-    ADD_ATTR: ['type', 'checked', 'disabled', 'data-rich-expand'],
-    ALLOWED_URI_REGEXP:
-      /^(?:(?:https?|mailto|tel|vault-asset|file):|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i
+    ALLOWED_TAGS: MARKDOWN_ALLOWED_TAGS,
+    ALLOWED_ATTR: [...MARKDOWN_ALLOWED_ATTR, 'class', 'data-rich-expand'],
+    ALLOWED_URI_REGEXP: MARKDOWN_ALLOWED_URI_REGEXP,
+    ALLOW_DATA_ATTR: false,
+    ALLOW_ARIA_ATTR: false
   })
 }
 
@@ -69,23 +78,166 @@ type SeqOp<T> =
   | { kind: 'delete'; oldItem: T }
   | { kind: 'insert'; newItem: T }
 
+// LCS 的 DP 表格规模上限（格数）。超过后改走唯一锚点分段，避免大文档
+// （如 3000 段 vs 3000 段）分配数百万格并长时间占用主线程。
+const LCS_MAX_CELLS = 250_000
+
 function lcsSeq<T>(
   oldArr: T[],
   newArr: T[],
-  isEqual: (a: T, b: T) => boolean
+  isEqual: (a: T, b: T) => boolean,
+  keyFn?: (item: T) => string
 ): SeqOp<T>[] {
-  const m = oldArr.length
-  const n = newArr.length
-  if (m === 0) return newArr.map((newItem) => ({ kind: 'insert', newItem }))
-  if (n === 0) return oldArr.map((oldItem) => ({ kind: 'delete', oldItem }))
+  // 有 keyFn 时先把判等键算好，避免 DP 内反复序列化 outerHTML
+  const oldKeys = keyFn ? oldArr.map(keyFn) : null
+  const newKeys = keyFn ? newArr.map(keyFn) : null
+  const equalAt = (i: number, j: number): boolean =>
+    oldKeys && newKeys ? oldKeys[i] === newKeys[j] : isEqual(oldArr[i], newArr[j])
 
+  return lcsRange(oldArr, newArr, equalAt, oldKeys, newKeys, 0, oldArr.length, 0, newArr.length, 0)
+}
+
+function lcsRange<T>(
+  oldArr: T[],
+  newArr: T[],
+  equalAt: (i: number, j: number) => boolean,
+  oldKeys: string[] | null,
+  newKeys: string[] | null,
+  oStart: number,
+  oEnd: number,
+  nStart: number,
+  nEnd: number,
+  depth: number
+): SeqOp<T>[] {
+  // 公共前后缀裁剪：大文档通常只有局部变更，先把两端相同部分摘掉
+  let prefix = 0
+  while (
+    oStart + prefix < oEnd &&
+    nStart + prefix < nEnd &&
+    equalAt(oStart + prefix, nStart + prefix)
+  ) {
+    prefix++
+  }
+  let suffix = 0
+  while (
+    suffix < oEnd - oStart - prefix &&
+    suffix < nEnd - nStart - prefix &&
+    equalAt(oEnd - 1 - suffix, nEnd - 1 - suffix)
+  ) {
+    suffix++
+  }
+
+  const head: SeqOp<T>[] = []
+  for (let k = 0; k < prefix; k++) {
+    head.push({ kind: 'equal', oldItem: oldArr[oStart + k], newItem: newArr[nStart + k] })
+  }
+  const tail: SeqOp<T>[] = []
+  for (let k = 0; k < suffix; k++) {
+    tail.push({
+      kind: 'equal',
+      oldItem: oldArr[oEnd - suffix + k],
+      newItem: newArr[nEnd - suffix + k]
+    })
+  }
+
+  const oMidStart = oStart + prefix
+  const oMidEnd = oEnd - suffix
+  const nMidStart = nStart + prefix
+  const nMidEnd = nEnd - suffix
+  const m = oMidEnd - oMidStart
+  const n = nMidEnd - nMidStart
+
+  if (m === 0 || n === 0) {
+    const mid: SeqOp<T>[] = []
+    for (let i = oMidStart; i < oMidEnd; i++) mid.push({ kind: 'delete', oldItem: oldArr[i] })
+    for (let j = nMidStart; j < nMidEnd; j++) mid.push({ kind: 'insert', newItem: newArr[j] })
+    return [...head, ...mid, ...tail]
+  }
+
+  if (m * n <= LCS_MAX_CELLS) {
+    return [...head, ...lcsDp(oldArr, newArr, equalAt, oMidStart, oMidEnd, nMidStart, nMidEnd), ...tail]
+  }
+
+  // 超限：用两边都只出现一次的相同项作锚点分段，段内递归；
+  // 找不到锚点（或递归过深）时整段降级为删除+新增，交给后续相似配对处理，
+  // 保证不分配巨型 DP 表、不长时间卡死。
+  const anchors =
+    oldKeys && newKeys && depth < 8
+      ? findUniqueAnchors(oldKeys, newKeys, oMidStart, oMidEnd, nMidStart, nMidEnd)
+      : []
+  if (anchors.length === 0) {
+    const mid: SeqOp<T>[] = []
+    for (let i = oMidStart; i < oMidEnd; i++) mid.push({ kind: 'delete', oldItem: oldArr[i] })
+    for (let j = nMidStart; j < nMidEnd; j++) mid.push({ kind: 'insert', newItem: newArr[j] })
+    return [...head, ...mid, ...tail]
+  }
+
+  const mid: SeqOp<T>[] = []
+  let oCursor = oMidStart
+  let nCursor = nMidStart
+  for (const anchor of anchors) {
+    mid.push(
+      ...lcsRange(oldArr, newArr, equalAt, oldKeys, newKeys, oCursor, anchor.oldIdx, nCursor, anchor.newIdx, depth + 1)
+    )
+    mid.push({ kind: 'equal', oldItem: oldArr[anchor.oldIdx], newItem: newArr[anchor.newIdx] })
+    oCursor = anchor.oldIdx + 1
+    nCursor = anchor.newIdx + 1
+  }
+  mid.push(
+    ...lcsRange(oldArr, newArr, equalAt, oldKeys, newKeys, oCursor, oMidEnd, nCursor, nMidEnd, depth + 1)
+  )
+  return [...head, ...mid, ...tail]
+}
+
+// 在区间内找两边各只出现一次、且顺序一致的相同键作为锚点
+function findUniqueAnchors(
+  oldKeys: string[],
+  newKeys: string[],
+  oStart: number,
+  oEnd: number,
+  nStart: number,
+  nEnd: number
+): Array<{ oldIdx: number; newIdx: number }> {
+  const oldCount = new Map<string, number>()
+  for (let i = oStart; i < oEnd; i++) oldCount.set(oldKeys[i], (oldCount.get(oldKeys[i]) || 0) + 1)
+  const newPos = new Map<string, number>()
+  const newCount = new Map<string, number>()
+  for (let j = nStart; j < nEnd; j++) {
+    newCount.set(newKeys[j], (newCount.get(newKeys[j]) || 0) + 1)
+    if (!newPos.has(newKeys[j])) newPos.set(newKeys[j], j)
+  }
+
+  const anchors: Array<{ oldIdx: number; newIdx: number }> = []
+  let lastNewIdx = nStart - 1
+  for (let i = oStart; i < oEnd; i++) {
+    const key = oldKeys[i]
+    if (oldCount.get(key) !== 1 || newCount.get(key) !== 1) continue
+    const newIdx = newPos.get(key)
+    if (newIdx === undefined || newIdx <= lastNewIdx) continue
+    anchors.push({ oldIdx: i, newIdx })
+    lastNewIdx = newIdx
+  }
+  return anchors
+}
+
+function lcsDp<T>(
+  oldArr: T[],
+  newArr: T[],
+  equalAt: (i: number, j: number) => boolean,
+  oStart: number,
+  oEnd: number,
+  nStart: number,
+  nEnd: number
+): SeqOp<T>[] {
+  const m = oEnd - oStart
+  const n = nEnd - nStart
   const dp = new Int32Array((m + 1) * (n + 1))
   const stride = n + 1
   for (let i = m - 1; i >= 0; i--) {
     const row = i * stride
     const nextRow = (i + 1) * stride
     for (let j = n - 1; j >= 0; j--) {
-      if (isEqual(oldArr[i], newArr[j])) {
+      if (equalAt(oStart + i, nStart + j)) {
         dp[row + j] = dp[nextRow + j + 1] + 1
       } else {
         const down = dp[nextRow + j]
@@ -99,18 +251,18 @@ function lcsSeq<T>(
   let i = 0
   let j = 0
   while (i < m && j < n) {
-    if (isEqual(oldArr[i], newArr[j])) {
-      ops.push({ kind: 'equal', oldItem: oldArr[i], newItem: newArr[j] })
+    if (equalAt(oStart + i, nStart + j)) {
+      ops.push({ kind: 'equal', oldItem: oldArr[oStart + i], newItem: newArr[nStart + j] })
       i++
       j++
     } else if (dp[(i + 1) * stride + j] >= dp[i * stride + j + 1]) {
-      ops.push({ kind: 'delete', oldItem: oldArr[i++] })
+      ops.push({ kind: 'delete', oldItem: oldArr[oStart + i++] })
     } else {
-      ops.push({ kind: 'insert', newItem: newArr[j++] })
+      ops.push({ kind: 'insert', newItem: newArr[nStart + j++] })
     }
   }
-  while (i < m) ops.push({ kind: 'delete', oldItem: oldArr[i++] })
-  while (j < n) ops.push({ kind: 'insert', newItem: newArr[j++] })
+  while (i < m) ops.push({ kind: 'delete', oldItem: oldArr[oStart + i++] })
+  while (j < n) ops.push({ kind: 'insert', newItem: newArr[nStart + j++] })
   return ops
 }
 
@@ -331,7 +483,7 @@ function diffInlineDom(oldEl: Element, newEl: Element): string {
   // 对极长内联段落按公共前后缀快速处理，避免内存抖动
   let ops: SeqOp<InlineToken>[]
   if (oldTokens.length * newTokens.length <= 160_000) {
-    ops = lcsSeq(oldTokens, newTokens, (a, b) => a.key === b.key)
+    ops = lcsSeq(oldTokens, newTokens, (a, b) => a.key === b.key, (t) => t.key)
   } else {
     let prefix = 0
     const minLen = Math.min(oldTokens.length, newTokens.length)
@@ -455,11 +607,20 @@ function buildModifiedListItemHtml(oldLi: Element, newLi: Element): string {
 }
 
 function diffListElement(oldList: Element, newList: Element, compact: boolean): string {
+  const both = diffListElementBoth(oldList, newList)
+  return compact ? both.compact : both.full
+}
+
+// 一次计算同时产出紧凑/全文两版，避免 compact 与 full 各跑一遍 LCS 与渲染
+function diffListElementBoth(
+  oldList: Element,
+  newList: Element
+): { compact: string; full: string } {
   const tag = newList.tagName.toLowerCase() === 'ol' ? 'ol' : 'ul'
   const oldItems = Array.from(oldList.children).filter((c) => c.tagName.toLowerCase() === 'li')
   const newItems = Array.from(newList.children).filter((c) => c.tagName.toLowerCase() === 'li')
 
-  const ops = lcsSeq(oldItems, newItems, (a, b) => a.outerHTML === b.outerHTML)
+  const ops = lcsSeq(oldItems, newItems, (a, b) => a.outerHTML === b.outerHTML, (el) => el.outerHTML)
   const paired = pairSimilarItems(ops, (a, b) => textSimilarity(a.textContent || '', b.textContent || ''), 0.36)
 
   const rendered: Array<{ changed: boolean; html: string }> = paired.map((p) => {
@@ -495,8 +656,9 @@ function diffListElement(oldList: Element, newList: Element, compact: boolean): 
     }
   })
 
-  if (!compact || rendered.length <= 8) {
-    return `<${tag}>${rendered.map((r) => r.html).join('')}</${tag}>`
+  const full = `<${tag}>${rendered.map((r) => r.html).join('')}</${tag}>`
+  if (rendered.length <= 8) {
+    return { compact: full, full }
   }
 
   // 紧凑模式仅保留变更项及其前后 1 条上下文
@@ -526,7 +688,7 @@ function diffListElement(oldList: Element, newList: Element, compact: boolean): 
       )
     }
   }
-  return `<${tag}>${pieces.join('')}</${tag}>`
+  return { compact: `<${tag}>${pieces.join('')}</${tag}>`, full }
 }
 
 function diffTableRowCells(oldRow: Element, newRow: Element): string {
@@ -562,6 +724,14 @@ function tableRowSimilarity(a: Element, b: Element): number {
 }
 
 function diffTableElement(oldWrap: Element, newWrap: Element, compact: boolean): string {
+  const both = diffTableElementBoth(oldWrap, newWrap)
+  return compact ? both.compact : both.full
+}
+
+function diffTableElementBoth(
+  oldWrap: Element,
+  newWrap: Element
+): { compact: string; full: string } {
   const oldTable = oldWrap.querySelector('table') || oldWrap
   const newTable = newWrap.querySelector('table') || newWrap
 
@@ -595,7 +765,7 @@ function diffTableElement(oldWrap: Element, newWrap: Element, compact: boolean):
 
   const oldRows = Array.from(oldTable.querySelectorAll('tbody > tr'))
   const newRows = Array.from(newTable.querySelectorAll('tbody > tr'))
-  const ops = lcsSeq(oldRows, newRows, (a, b) => a.outerHTML === b.outerHTML)
+  const ops = lcsSeq(oldRows, newRows, (a, b) => a.outerHTML === b.outerHTML, (el) => el.outerHTML)
   const paired = pairSimilarItems(ops, tableRowSimilarity, 0.38)
 
   const colCount = Math.max(
@@ -624,10 +794,11 @@ function diffTableElement(oldWrap: Element, newWrap: Element, compact: boolean):
     return { changed: true, html: diffTableRowCells(p.oldItem, p.newItem) }
   })
 
-  if (!compact || renderedRows.length <= 8) {
-    return `<div class="vault-md-table-wrap"><table>${theadHtml}<tbody>${renderedRows
-      .map((r) => r.html)
-      .join('')}</tbody></table></div>`
+  const full = `<div class="vault-md-table-wrap"><table>${theadHtml}<tbody>${renderedRows
+    .map((r) => r.html)
+    .join('')}</tbody></table></div>`
+  if (renderedRows.length <= 8) {
+    return { compact: full, full }
   }
 
   const keep = new Array(renderedRows.length).fill(false)
@@ -657,7 +828,10 @@ function diffTableElement(oldWrap: Element, newWrap: Element, compact: boolean):
     }
   }
 
-  return `<div class="vault-md-table-wrap"><table>${theadHtml}<tbody>${rowsOut.join('')}</tbody></table></div>`
+  return {
+    compact: `<div class="vault-md-table-wrap"><table>${theadHtml}<tbody>${rowsOut.join('')}</tbody></table></div>`,
+    full
+  }
 }
 
 function diffCodeBlock(oldPre: Element, newPre: Element): string {
@@ -772,21 +946,23 @@ function renderPairedBlock(op: PairedOp<TopBlock>): RenderedTopBlock {
   const oldB = op.oldItem
   const newB = op.newItem
   if (oldB.kind === 'list' && newB.kind === 'list') {
+    const both = diffListElementBoth(oldB.el, newB.el)
     return {
       changed: true,
       isHeading: false,
       headingLevel: 0,
-      compactHtml: diffListElement(oldB.el, newB.el, true),
-      fullHtml: diffListElement(oldB.el, newB.el, false)
+      compactHtml: both.compact,
+      fullHtml: both.full
     }
   }
   if (oldB.kind === 'table' && newB.kind === 'table') {
+    const both = diffTableElementBoth(oldB.el, newB.el)
     return {
       changed: true,
       isHeading: false,
       headingLevel: 0,
-      compactHtml: diffTableElement(oldB.el, newB.el, true),
-      fullHtml: diffTableElement(oldB.el, newB.el, false)
+      compactHtml: both.compact,
+      fullHtml: both.full
     }
   }
   if (oldB.kind === 'code' && newB.kind === 'code') {
@@ -858,7 +1034,7 @@ export function computeRichMarkdownDiff(oldMd: string, newMd: string): RichDiffR
   const oldBlocks = Array.from(oldDoc.body.children).map(classifyBlock)
   const newBlocks = Array.from(newDoc.body.children).map(classifyBlock)
 
-  const seqOps = lcsSeq(oldBlocks, newBlocks, (a, b) => a.outerHtml === b.outerHtml)
+  const seqOps = lcsSeq(oldBlocks, newBlocks, (a, b) => a.outerHtml === b.outerHtml, (b) => b.outerHtml)
   const paired = pairSimilarItems(seqOps, blockSimilarity, 0.38)
 
   let addedBlocks = 0

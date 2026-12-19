@@ -89,9 +89,25 @@ const newTagInput = ref('')
 const pathCheck = ref<PathCheckResult>({ kind: 'empty', exists: false })
 const loadedId = ref<string | null>(null)
 const mainScrollRef = ref<HTMLElement | null>(null)
+// 系统流程（切换项目 / 应用外部正文）进行中时锁定编辑，避免草稿与目标项目错位
+const systemEditLock = ref(0)
+const editLocked = computed(() => !!props.project?.isDeleted || systemEditLock.value > 0)
 let suppressWatch = false
+let suppressWatchToken = 0
 let autosaveTimer: number | null = null
 let pathCheckTimer: number | null = null
+// 保存串行化与脏标记代次：只有保存期间没有新编辑时才置为 saved
+let dirtyGeneration = 0
+let savedGeneration = 0
+let saveQueue: Promise<unknown> = Promise.resolve()
+let queuedSave: {
+  targetId: string
+  generation: number
+  payloadKey: string
+  promise: Promise<boolean>
+} | null = null
+let switchLocked = false
+let switchSeq = 0
 
 const syncCheck = ref<ProjectSyncCheckResult | null>(null)
 const syncChecking = ref(false)
@@ -112,9 +128,19 @@ function cloneLinks(links: ExtraLink[]): ExtraLink[] {
   return links.map((l) => ({ ...l }))
 }
 
+function beginSuppressWatch(): void {
+  suppressWatch = true
+  const token = ++suppressWatchToken
+  window.setTimeout(() => {
+    if (suppressWatchToken === token) {
+      suppressWatch = false
+    }
+  }, 0)
+}
+
 function loadProjectIntoDraft(record: ProjectRecord | null): void {
   const switchedDoc = (record?.id ?? null) !== loadedId.value
-  suppressWatch = true
+  beginSuppressWatch()
   if (autosaveTimer) {
     window.clearTimeout(autosaveTimer)
     autosaveTimer = null
@@ -143,12 +169,10 @@ function loadProjectIntoDraft(record: ProjectRecord | null): void {
     void runPathCheck(record.location)
   }
   saveState.value = 'saved'
+  savedGeneration = dirtyGeneration
   if (switchedDoc && mainScrollRef.value) {
     mainScrollRef.value.scrollTop = 0
   }
-  window.setTimeout(() => {
-    suppressWatch = false
-  }, 0)
 }
 
 async function runPathCheck(target: string): Promise<void> {
@@ -171,9 +195,17 @@ async function runPathCheck(target: string): Promise<void> {
   }
 }
 
+function releaseSwitchLock(): void {
+  if (switchLocked) {
+    switchLocked = false
+    systemEditLock.value = Math.max(0, systemEditLock.value - 1)
+  }
+}
+
 watch(
   () => props.project?.id,
-  async (_newId, oldId) => {
+  async (newId, oldId) => {
+    const seq = ++switchSeq
     if (syncRunning.value && activeSyncRequestId) {
       void window.vaultApi.cancelAiOptimize(activeSyncRequestId)
       syncRunning.value = false
@@ -181,10 +213,34 @@ watch(
     }
     syncCheck.value = null
     syncModalVisible.value = false
-    if (oldId && saveState.value === 'dirty') {
-      await saveTargetById(oldId)
+    // 草稿仍属于当前已加载项目（例如保存失败后重新选中它）：保留草稿，不重新加载
+    if (newId && newId === loadedId.value) {
+      releaseSwitchLock()
+      return
     }
+    const draftOwnerId = loadedId.value
+    if (oldId && draftOwnerId && draftOwnerId !== newId) {
+      // 切换期间锁定编辑，避免新项目标题下编辑旧草稿、编辑被丢弃
+      if (!switchLocked) {
+        switchLocked = true
+        systemEditLock.value += 1
+      }
+      if (dirtyGeneration > savedGeneration || autosaveTimer) {
+        const ok = await saveTargetById(draftOwnerId)
+        if (seq !== switchSeq) return
+        if (!ok) {
+          // 保存失败：不加载新项目，保留旧草稿并保持锁定，用户可点「保存」重试
+          emit('notify', {
+            message: '当前档案保存失败，已保留未保存草稿，未切换项目；请点击「保存」重试',
+            type: 'error'
+          })
+          return
+        }
+      }
+    }
+    if (seq !== switchSeq) return
     loadProjectIntoDraft(props.project)
+    releaseSwitchLock()
     if (props.project && !props.project.isDeleted && props.aiSyncConfig?.detectOnOpen !== false) {
       void runSyncCheck(props.project.id, true)
     }
@@ -205,7 +261,10 @@ watch(
   ],
   () => {
     if (suppressWatch || !loadedId.value || props.project?.isDeleted) return
-    saveState.value = 'dirty'
+    dirtyGeneration += 1
+    if (saveState.value !== 'saving') {
+      saveState.value = 'dirty'
+    }
     if (autosaveTimer) window.clearTimeout(autosaveTimer)
     autosaveTimer = window.setTimeout(() => {
       void flushSave()
@@ -236,29 +295,73 @@ function buildPayload(): ProjectUpdateInput {
   }
 }
 
-async function saveTargetById(targetId: string): Promise<void> {
+function saveTargetById(
+  targetId: string,
+  payload: ProjectUpdateInput = buildPayload(),
+  generation: number = dirtyGeneration
+): Promise<boolean> {
   if (autosaveTimer) {
     window.clearTimeout(autosaveTimer)
     autosaveTimer = null
   }
-  saveState.value = 'saving'
-  try {
-    const updated = await window.vaultApi.updateProject(targetId, buildPayload())
-    saveState.value = 'saved'
-    emit('saved', updated)
-  } catch (err) {
-    saveState.value = 'dirty'
-    emit('notify', {
-      message: err instanceof Error ? err.message : '保存失败',
-      type: 'error'
-    })
+  // 已有同目标、同代次、同内容的保存排队/进行中时合并，避免并发重复请求
+  const payloadKey = JSON.stringify(payload)
+  if (
+    queuedSave &&
+    queuedSave.targetId === targetId &&
+    queuedSave.generation === generation &&
+    queuedSave.payloadKey === payloadKey
+  ) {
+    return queuedSave.promise
   }
+  const run = async (): Promise<boolean> => {
+    saveState.value = 'saving'
+    try {
+      const updated = await window.vaultApi.updateProject(targetId, payload)
+      if (generation > savedGeneration) {
+        savedGeneration = generation
+      }
+      // 保存期间又有新编辑时保持 dirty，等待下一次自动保存/手动保存
+      saveState.value = dirtyGeneration > savedGeneration ? 'dirty' : 'saved'
+      emit('saved', updated)
+      return true
+    } catch (err) {
+      saveState.value = 'dirty'
+      emit('notify', {
+        message: err instanceof Error ? err.message : '保存失败',
+        type: 'error'
+      })
+      return false
+    }
+  }
+  const promise = saveQueue.then(run, run)
+  saveQueue = promise.then(
+    () => undefined,
+    () => undefined
+  )
+  queuedSave = { targetId, generation, payloadKey, promise }
+  void promise.then(() => {
+    if (queuedSave?.promise === promise) {
+      queuedSave = null
+    }
+  })
+  return promise
 }
 
-async function flushSave(): Promise<void> {
-  if (!loadedId.value || props.project?.isDeleted) return
-  if (saveState.value === 'saved' && !autosaveTimer) return
-  await saveTargetById(loadedId.value)
+async function flushSave(): Promise<boolean> {
+  if (!loadedId.value) return true
+  if (props.project?.isDeleted && props.project.id === loadedId.value) return true
+  if (dirtyGeneration <= savedGeneration && !autosaveTimer) return true
+  const ok = await saveTargetById(loadedId.value)
+  if (ok && switchLocked && (props.project?.id ?? null) !== loadedId.value) {
+    // 切换时保存失败后手动重试成功：完成之前被阻止的切换
+    loadProjectIntoDraft(props.project)
+    releaseSwitchLock()
+    if (props.project && !props.project.isDeleted && props.aiSyncConfig?.detectOnOpen !== false) {
+      void runSyncCheck(props.project.id, true)
+    }
+  }
+  return ok
 }
 
 async function handleAiApplied(): Promise<void> {
@@ -270,15 +373,19 @@ async function handleAiApplied(): Promise<void> {
 defineExpose({ flushSave })
 
 async function pickFolder(): Promise<void> {
+  if (editLocked.value) return
+  const ownerId = loadedId.value
   const picked = await window.vaultApi.selectDirectory(draft.location || undefined)
-  if (picked) {
+  if (picked && loadedId.value === ownerId && !editLocked.value) {
     draft.location = picked
   }
 }
 
 async function pickFile(): Promise<void> {
+  if (editLocked.value) return
+  const ownerId = loadedId.value
   const picked = await window.vaultApi.selectFile(draft.location || undefined)
-  if (picked) {
+  if (picked && loadedId.value === ownerId && !editLocked.value) {
     draft.location = picked
   }
 }
@@ -297,6 +404,7 @@ async function copyText(text: string): Promise<void> {
 }
 
 function addExtraLink(): void {
+  if (editLocked.value) return
   draft.extraLinks.push({
     id: crypto.randomUUID(),
     label: '',
@@ -306,10 +414,12 @@ function addExtraLink(): void {
 }
 
 function removeExtraLink(idx: number): void {
+  if (editLocked.value) return
   draft.extraLinks.splice(idx, 1)
 }
 
 function addTag(raw?: string): void {
+  if (editLocked.value) return
   const tag = (raw ?? newTagInput.value).trim()
   if (!tag) return
   if (!draft.tags.includes(tag)) {
@@ -319,6 +429,7 @@ function addTag(raw?: string): void {
 }
 
 function removeTag(idx: number): void {
+  if (editLocked.value) return
   draft.tags.splice(idx, 1)
 }
 
@@ -339,12 +450,14 @@ const plainCharCount = computed(() => {
 
 async function handleExport(kind: 'md' | 'html'): Promise<void> {
   showExportMenu.value = false
-  if (!props.project) return
-  await flushSave()
+  if (!props.project || systemEditLock.value > 0) return
+  const exportId = props.project.id
+  const ok = await flushSave()
+  if (!ok || loadedId.value !== exportId) return
   const res =
     kind === 'md'
-      ? await window.vaultApi.exportProjectMarkdown(props.project.id)
-      : await window.vaultApi.exportProjectHtml(props.project.id)
+      ? await window.vaultApi.exportProjectMarkdown(exportId)
+      : await window.vaultApi.exportProjectHtml(exportId)
 
   if (res.canceled) return
   if (res.ok) {
@@ -389,19 +502,40 @@ function ensureSyncProgressListener(): void {
   })
 }
 
-function applyExternalNotesUpdate(updated: ProjectRecord): void {
-  if (loadedId.value !== updated.id) return
-  suppressWatch = true
-  if (autosaveTimer) {
-    window.clearTimeout(autosaveTimer)
-    autosaveTimer = null
+async function applyExternalNotesUpdate(updated: ProjectRecord): Promise<boolean> {
+  if (loadedId.value !== updated.id) return false
+  // 应用期间锁定编辑，先把名称/标签/链接等未保存字段落盘（正文用外部新版，避免把旧正文写回库）
+  systemEditLock.value += 1
+  try {
+    let flushed = false
+    if (dirtyGeneration > savedGeneration || autosaveTimer) {
+      const ok = await saveTargetById(updated.id, { ...buildPayload(), notesMd: updated.notesMd })
+      if (!ok) {
+        emit('notify', {
+          message: '本地未保存修改保存失败，已取消应用外部正文，草稿已保留',
+          type: 'error'
+        })
+        return false
+      }
+      flushed = true
+    }
+    if (loadedId.value !== updated.id) return false
+    beginSuppressWatch()
+    if (autosaveTimer) {
+      window.clearTimeout(autosaveTimer)
+      autosaveTimer = null
+    }
+    draft.notesMd = updated.notesMd
+    savedGeneration = dirtyGeneration
+    saveState.value = 'saved'
+    // flush 时已 emit 过包含最新字段的记录，避免用外部旧字段覆盖列表
+    if (!flushed) {
+      emit('saved', updated)
+    }
+    return true
+  } finally {
+    systemEditLock.value = Math.max(0, systemEditLock.value - 1)
   }
-  draft.notesMd = updated.notesMd
-  saveState.value = 'saved'
-  emit('saved', updated)
-  window.setTimeout(() => {
-    suppressWatch = false
-  }, 0)
 }
 
 async function runSyncCheck(targetId?: string, allowAutoTrigger = true): Promise<void> {
@@ -453,8 +587,10 @@ async function triggerProjectSync(
     return
   }
 
-  if (saveState.value === 'dirty') {
-    await flushSave()
+  if (dirtyGeneration > savedGeneration || autosaveTimer) {
+    const ok = await flushSave()
+    if (!ok) return
+    if (loadedId.value !== pid || syncRunning.value) return
   }
 
   ensureSyncProgressListener()
@@ -487,11 +623,13 @@ async function triggerProjectSync(
     }
 
     if (res.data.applied && res.data.project) {
-      applyExternalNotesUpdate(res.data.project)
-      emit('notify', {
-        message: `已自动更新「其他说明」：${res.data.summary}`,
-        type: 'success'
-      })
+      const appliedOk = await applyExternalNotesUpdate(res.data.project)
+      if (appliedOk) {
+        emit('notify', {
+          message: `已自动更新「其他说明」：${res.data.summary}`,
+          type: 'success'
+        })
+      }
       await runSyncCheck(pid, false)
     } else {
       await runSyncCheck(pid, false)
@@ -550,15 +688,30 @@ async function openSyncModal(mode: 'draft' | 'history'): Promise<void> {
   await loadNotesHistory(pid)
 }
 
+async function flushBeforeExternalChange(actionLabel: string): Promise<boolean> {
+  if (dirtyGeneration <= savedGeneration && !autosaveTimer) return true
+  const ok = await flushSave()
+  if (!ok) {
+    emit('notify', {
+      message: `本地未保存修改保存失败，已取消${actionLabel}，草稿已保留`,
+      type: 'error'
+    })
+  }
+  return ok
+}
+
 async function handleApplyDraft(forceOverwrite = false): Promise<void> {
   const pid = loadedId.value
   if (!pid) return
   syncModalBusy.value = true
   try {
+    if (!(await flushBeforeExternalChange('应用同步草稿'))) return
+    if (loadedId.value !== pid) return
     const res = await window.vaultApi.applyProjectSyncDraft(pid, forceOverwrite)
     if (loadedId.value !== pid) return
     if (res.ok && res.data) {
-      applyExternalNotesUpdate(res.data)
+      const appliedOk = await applyExternalNotesUpdate(res.data)
+      if (!appliedOk) return
       syncModalVisible.value = false
       emit('notify', { message: '已应用同步草稿（旧版正文已保留至历史快照）', type: 'success' })
       await runSyncCheck(pid, false)
@@ -597,10 +750,13 @@ async function handleRollbackHistory(historyId: string): Promise<void> {
   if (!pid) return
   syncModalBusy.value = true
   try {
+    if (!(await flushBeforeExternalChange('恢复历史版本'))) return
+    if (loadedId.value !== pid) return
     const res = await window.vaultApi.rollbackProjectNotes(pid, historyId)
     if (loadedId.value !== pid) return
     if (res.ok && res.data) {
-      applyExternalNotesUpdate(res.data)
+      const appliedOk = await applyExternalNotesUpdate(res.data)
+      if (!appliedOk) return
       syncModalVisible.value = false
       emit('notify', { message: '已恢复到所选历史版本', type: 'success' })
       await runSyncCheck(pid, false)
@@ -613,6 +769,10 @@ async function handleRollbackHistory(historyId: string): Promise<void> {
 }
 
 onBeforeUnmount(() => {
+  // 卸载前尝试把未保存草稿落盘（payload 在调用时同步快照）
+  if (loadedId.value && dirtyGeneration > savedGeneration) {
+    void saveTargetById(loadedId.value)
+  }
   if (autosaveTimer) window.clearTimeout(autosaveTimer)
   if (pathCheckTimer) window.clearTimeout(pathCheckTimer)
   if (syncRunning.value && activeSyncRequestId) {
@@ -685,6 +845,7 @@ function formatFullTime(iso: string): string {
             <button
               type="button"
               class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium"
+              :disabled="systemEditLock > 0"
               @click="emit('restore', project.id)"
             >
               <RotateCcw class="w-3.5 h-3.5" />
@@ -693,6 +854,7 @@ function formatFullTime(iso: string): string {
             <button
               type="button"
               class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium"
+              :disabled="systemEditLock > 0"
               @click="emit('hard-delete', project.id)"
             >
               <Trash2 class="w-3.5 h-3.5" />
@@ -719,6 +881,7 @@ function formatFullTime(iso: string): string {
                   ? 'border-amber-300 bg-amber-50 text-amber-700 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-300'
                   : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
               "
+              :disabled="systemEditLock > 0"
               @click="emit('toggle-pin', project.id)"
             >
               <Pin class="w-3.5 h-3.5" :class="project.isPinned ? 'fill-amber-500' : ''" />
@@ -729,6 +892,7 @@ function formatFullTime(iso: string): string {
               <button
                 type="button"
                 class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                :disabled="systemEditLock > 0"
                 @click="showExportMenu = !showExportMenu"
               >
                 <Download class="w-3.5 h-3.5" />
@@ -769,6 +933,7 @@ function formatFullTime(iso: string): string {
               type="button"
               class="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-rose-600 hover:border-rose-300 dark:hover:text-rose-400"
               title="移入回收站"
+              :disabled="systemEditLock > 0"
               @click="emit('soft-delete', project.id)"
             >
               <Trash2 class="w-3.5 h-3.5" />
@@ -789,7 +954,7 @@ function formatFullTime(iso: string): string {
             <input
               v-model="draft.name"
               type="text"
-              :disabled="project.isDeleted"
+              :disabled="editLocked"
               placeholder="输入项目名称..."
               class="flex-1 text-xl font-bold bg-transparent text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none border-b border-transparent focus:border-indigo-500 pb-1"
             />
@@ -813,7 +978,7 @@ function formatFullTime(iso: string): string {
               >
                 <button
                   type="button"
-                  :disabled="project.isDeleted"
+                  :disabled="editLocked"
                   class="px-3 py-1 rounded-md text-xs font-medium transition-colors"
                   :class="
                     draft.type === 'work'
@@ -826,7 +991,7 @@ function formatFullTime(iso: string): string {
                 </button>
                 <button
                   type="button"
-                  :disabled="project.isDeleted"
+                  :disabled="editLocked"
                   class="px-3 py-1 rounded-md text-xs font-medium transition-colors"
                   :class="
                     draft.type === 'personal'
@@ -844,7 +1009,7 @@ function formatFullTime(iso: string): string {
               <span class="text-xs font-medium text-slate-500 dark:text-slate-400">项目状态：</span>
               <select
                 v-model="draft.status"
-                :disabled="project.isDeleted"
+                :disabled="editLocked"
                 class="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs text-slate-700 dark:text-slate-200 focus:outline-none focus:border-indigo-500"
               >
                 <option value="active">进行中</option>
@@ -864,7 +1029,7 @@ function formatFullTime(iso: string): string {
               <textarea
                 v-model="draft.description"
                 rows="2"
-                :disabled="project.isDeleted"
+                :disabled="editLocked"
                 placeholder="一句话概括项目背景、职责或核心目标..."
                 class="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 text-sm text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/25 focus:border-indigo-500 resize-y"
               />
@@ -901,7 +1066,7 @@ function formatFullTime(iso: string): string {
                 <input
                   v-model="draft.location"
                   type="text"
-                  :disabled="project.isDeleted"
+                  :disabled="editLocked"
                   placeholder="例如：D:\Workspace\my-project 或 https://github.com/..."
                   class="flex-1 min-w-[240px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 text-xs font-mono text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/25 focus:border-indigo-500"
                 />
@@ -969,14 +1134,14 @@ function formatFullTime(iso: string): string {
                   <input
                     v-model="link.label"
                     type="text"
-                    :disabled="project.isDeleted"
+                    :disabled="editLocked"
                     placeholder="名称（如：Git仓库）"
                     class="w-36 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 text-xs focus:outline-none focus:border-indigo-500"
                   />
                   <input
                     v-model="link.url"
                     type="text"
-                    :disabled="project.isDeleted"
+                    :disabled="editLocked"
                     placeholder="URL 或本地路径"
                     class="flex-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 text-xs font-mono focus:outline-none focus:border-indigo-500"
                   />
@@ -1174,7 +1339,7 @@ function formatFullTime(iso: string): string {
           <MarkdownEditor
             v-model="draft.notesMd"
             :doc-id="loadedId"
-            :editable="!project.isDeleted"
+            :editable="!editLocked"
             :project-context="aiProjectContext"
             :has-ai-key="hasAiKey"
             class="flex-1 min-h-[420px]"

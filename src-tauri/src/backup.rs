@@ -4,14 +4,51 @@ use crate::models::ProjectRecord;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use pulldown_cmark::{html as md_html, Options as MdOptions, Parser as MdParser};
 use regex::Regex;
-use rusqlite::Connection;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
+use uuid::Uuid;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
+
+/// 备份导入上限，防止恶意压缩包（zip bomb）耗尽内存/磁盘。
+const MAX_IMPORT_ENTRIES: usize = 10_000;
+const MAX_IMPORT_DB_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_IMPORT_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_IMPORT_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// 导入暂存目录守卫：无论成功失败，离开作用域时清理暂存内容。
+struct StagingGuard(std::path::PathBuf);
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 将压缩条目流式写入目标文件，边读边计数，超限立即报错。
+fn copy_entry_limited<R: Read>(
+    reader: &mut R,
+    dest: &Path,
+    limit: u64,
+    total: &mut u64,
+    label: &str,
+) -> Result<(), String> {
+    let mut file = File::create(dest).map_err(|e| format!("写入{label}失败: {e}"))?;
+    let mut limited = reader.by_ref().take(limit + 1);
+    let written = io::copy(&mut limited, &mut file).map_err(|e| format!("读取{label}失败: {e}"))?;
+    if written > limit {
+        return Err(format!("备份包中的{label}超过大小上限，已拒绝导入"));
+    }
+    *total = total.saturating_add(written);
+    if *total > MAX_IMPORT_TOTAL_BYTES {
+        return Err("备份包解压总大小超过上限，已拒绝导入".to_string());
+    }
+    file.flush().map_err(|e| format!("写入{label}失败: {e}"))?;
+    Ok(())
+}
 
 fn status_label(status: &str) -> &str {
     match status {
@@ -70,9 +107,22 @@ pub fn import_backup_zip_from_path(
 ) -> Result<usize, String> {
     let file = File::open(zip_path).map_err(|e| format!("打开备份包失败: {e}"))?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("解析备份包失败: {e}"))?;
+    if archive.len() > MAX_IMPORT_ENTRIES {
+        return Err("备份包条目数量超过上限，已拒绝导入".to_string());
+    }
 
-    let mut db_bytes: Option<Vec<u8>> = None;
-    let mut attachment_files: Vec<(String, Vec<u8>)> = Vec::new();
+    // 先全部解压到数据目录内的暂存目录（同文件系统，后续 rename 原子），
+    // 校验通过且附件齐备后才与数据库一起切换；任一步失败都不动现有数据。
+    fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    let staging_dir = data_dir.join(format!(".import-staging-{}", Uuid::new_v4().simple()));
+    let staged_attachments = staging_dir.join("attachments");
+    fs::create_dir_all(&staged_attachments).map_err(|e| format!("创建导入暂存目录失败: {e}"))?;
+    let _staging_guard = StagingGuard(staging_dir.clone());
+    let staged_db = staging_dir.join("archive.db");
+
+    let mut seen_db = false;
+    let mut seen_attachments: HashSet<String> = HashSet::new();
+    let mut total_bytes: u64 = 0;
 
     for i in 0..archive.len() {
         let mut entry = archive
@@ -83,74 +133,64 @@ pub fn import_backup_zip_from_path(
         }
         let normalized = entry.name().replace('\\', "/");
         if normalized == "archive.db" {
-            let mut buf = Vec::new();
-            entry
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("读取备份数据库失败: {e}"))?;
-            db_bytes = Some(buf);
-        } else if normalized.starts_with("attachments/") {
-            if normalized.contains("..") {
-                continue;
+            if seen_db {
+                return Err("无效的备份包：archive.db 条目重复".to_string());
             }
-            if let Some(name) = Path::new(&normalized).file_name().and_then(|n| n.to_str()) {
-                if !name.is_empty() && name != "." && name != ".." {
-                    let mut buf = Vec::new();
-                    entry
-                        .read_to_end(&mut buf)
-                        .map_err(|e| format!("读取附件失败: {e}"))?;
-                    attachment_files.push((name.to_string(), buf));
-                }
+            if entry.size() > MAX_IMPORT_DB_BYTES {
+                return Err("备份包中的数据库超过大小上限，已拒绝导入".to_string());
             }
+            copy_entry_limited(
+                &mut entry,
+                &staged_db,
+                MAX_IMPORT_DB_BYTES,
+                &mut total_bytes,
+                "备份数据库",
+            )?;
+            seen_db = true;
+        } else if let Some(rest) = normalized.strip_prefix("attachments/") {
+            // 附件只允许拍平为单文件名；路径穿越、ADS/盘符冒号直接拒绝，
+            // 拍平后重名（含大小写不敏感文件系统上的冲突）也拒绝，避免互相覆盖。
+            if rest.is_empty()
+                || rest.contains(':')
+                || rest.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            {
+                return Err(format!("无效的备份包：附件路径不合法（{normalized}）"));
+            }
+            let name = Path::new(rest)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+                .ok_or_else(|| format!("无效的备份包：附件文件名不合法（{normalized}）"))?
+                .to_string();
+            if !seen_attachments.insert(name.to_ascii_lowercase()) {
+                return Err(format!(
+                    "无效的备份包：附件 {name} 重名（拍平后冲突），已拒绝导入"
+                ));
+            }
+            if entry.size() > MAX_IMPORT_ATTACHMENT_BYTES {
+                return Err(format!("备份包中的附件 {name} 超过大小上限，已拒绝导入"));
+            }
+            copy_entry_limited(
+                &mut entry,
+                &staged_attachments.join(&name),
+                MAX_IMPORT_ATTACHMENT_BYTES,
+                &mut total_bytes,
+                "附件",
+            )?;
         }
+        // 其他条目忽略（不解压），但已计入条目数上限。
     }
 
-    let db_bytes = db_bytes.ok_or_else(|| "无效的备份包：未找到 archive.db 文件".to_string())?;
-
-    // 写入临时文件并用 SQLite 验证结构完整性
-    fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
-    let tmp_check = data_dir.join("archive.db.verify.tmp");
-    fs::write(&tmp_check, &db_bytes).map_err(|e| format!("写入校验临时文件失败: {e}"))?;
-
-    let count: usize = {
-        let check_conn = Connection::open(&tmp_check).map_err(|e| {
-            let _ = fs::remove_file(&tmp_check);
-            format!("无效的数据库文件: {e}")
-        })?;
-        let has_projects: bool = check_conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='projects'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .map(|c| c > 0)
-            .unwrap_or(false);
-        if !has_projects {
-            let _ = fs::remove_file(&tmp_check);
-            return Err("无效的备份包：缺少 projects 数据表".to_string());
-        }
-        let active_cnt: i64 = check_conn
-            .query_row(
-                "SELECT COUNT(*) FROM projects WHERE is_deleted = 0",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        active_cnt.max(0) as usize
-    };
-
-    // 关闭旧数据库句柄并原子替换 archive.db（自动保留 .bak 备份）
-    vault_db.replace_database_file(&tmp_check, data_dir)?;
-
-    let attachments_dir = data_dir.join("attachments");
-    fs::create_dir_all(&attachments_dir).map_err(|e| format!("创建附件目录失败: {e}"))?;
-    let canon_att = fs::canonicalize(&attachments_dir)
-        .map_err(|e| format!("解析附件目录失败: {e}"))?;
-    for (file_name, bytes) in attachment_files {
-        let dest = canon_att.join(&file_name);
-        if dest.starts_with(&canon_att) {
-            fs::write(dest, bytes).map_err(|e| format!("恢复附件失败: {e}"))?;
-        }
+    if !seen_db {
+        return Err("无效的备份包：未找到 archive.db 文件".to_string());
     }
+
+    // 替换前在暂存副本上做完整性 + 必需表/列校验并跑迁移，
+    // 不兼容的库在这里就被拒绝，不会碰到现有数据库。
+    let count = crate::db::validate_import_database(&staged_db)?;
+
+    // 数据库与附件一起切换，失败时由 db 层回滚到旧库与旧附件。
+    vault_db.replace_database_and_attachments(&staged_db, Some(&staged_attachments), data_dir)?;
 
     Ok(count)
 }
@@ -487,7 +527,25 @@ pub fn export_project_markdown_to_path(
             if filename.is_empty() {
                 return full.to_string();
             }
-            let ok = *copied_files.entry(filename.to_string()).or_insert_with(|| {
+            // 只取净化后的单文件名拼拷贝目标：vault-asset://media/../../evil.png
+            // 这类引用源文件解析会被规范化，但原始捕获串含 ../，直接 join
+            // 会逃逸 .assets 目录覆盖上层文件。链接改写也用净化后的名字。
+            let Some(safe_name) = Path::new(filename)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| {
+                    !n.is_empty()
+                        && *n != "."
+                        && *n != ".."
+                        && !n.contains('/')
+                        && !n.contains('\\')
+                        && !n.contains(':')
+                })
+                .map(|n| n.to_string())
+            else {
+                return full.to_string();
+            };
+            let ok = *copied_files.entry(safe_name.clone()).or_insert_with(|| {
                 let uri = format!("vault-asset://media/{filename}");
                 let Some(src_path) = resolve_vault_asset_file_path(data_dir, &uri) else {
                     return false;
@@ -498,10 +556,29 @@ pub fn export_project_markdown_to_path(
                     }
                     created_assets_dir = true;
                 }
-                fs::copy(&src_path, assets_dest_dir.join(filename)).is_ok()
+                // .assets 本身或目标文件是预置符号链接时，fs::copy 会跟随
+                // 链接写到目录外；前者拒绝拷贝，后者先移除链接本身。
+                if fs::symlink_metadata(&assets_dest_dir)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return false;
+                }
+                let dest = assets_dest_dir.join(&safe_name);
+                if !dest.starts_with(&assets_dest_dir) {
+                    return false;
+                }
+                if fs::symlink_metadata(&dest)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                    && fs::remove_file(&dest).is_err()
+                {
+                    return false;
+                }
+                fs::copy(&src_path, &dest).is_ok()
             });
             if ok {
-                format!("./{encoded_assets_folder}/{filename}")
+                format!("./{encoded_assets_folder}/{safe_name}")
             } else {
                 full.to_string()
             }
@@ -719,6 +796,114 @@ mod tests {
         assert!(migrated_table.contains("| 环境 | 端口 |"));
         assert!(migrated_table.contains("| --- | --- |"));
         assert!(migrated_table.contains("| 测试 | 8080 |"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_export_markdown_attachment_traversal_blocked() {
+        let base = std::env::temp_dir().join(format!("vault_export_trav_{}", Uuid::new_v4()));
+        let data_dir = base.join("data");
+        let out_dir = base.join("out");
+        fs::create_dir_all(data_dir.join("attachments")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(data_dir.join("attachments").join("evil.png"), b"EVIL").unwrap();
+        // 导出目录上层预置同名文件，穿越成功时会被覆盖
+        fs::write(base.join("evil.png"), b"ORIGINAL").unwrap();
+
+        let rec = ProjectRecord {
+            id: "1".to_string(),
+            name: "穿越测试".to_string(),
+            project_type: "work".to_string(),
+            status: "active".to_string(),
+            description: String::new(),
+            location: String::new(),
+            extra_links: Vec::new(),
+            tags: Vec::new(),
+            notes_md: "![x](vault-asset://media/../../evil.png)".to_string(),
+            notes_html: String::new(),
+            notes_text: String::new(),
+            is_pinned: false,
+            is_deleted: false,
+            deleted_at: None,
+            created_at: "2026-12-03T00:00:00Z".to_string(),
+            updated_at: "2026-12-03T00:00:00Z".to_string(),
+        };
+
+        let md_path = out_dir.join("doc.md");
+        export_project_markdown_to_path(&rec, &data_dir, &md_path).unwrap();
+        assert_eq!(fs::read(base.join("evil.png")).unwrap(), b"ORIGINAL");
+        assert!(out_dir.join("doc.assets").join("evil.png").exists());
+        let md_text = fs::read_to_string(&md_path).unwrap();
+        assert!(md_text.contains("./doc.assets/evil.png"));
+        assert!(!md_text.contains("../"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_import_rejects_invalid_db_and_duplicate_attachments() {
+        let base = std::env::temp_dir().join(format!("vault_import_guard_{}", Uuid::new_v4()));
+        let dir = base.join("data");
+        fs::create_dir_all(dir.join("attachments")).unwrap();
+        let db = VaultDatabase::open(&dir).unwrap();
+        fn count_projects(db: &VaultDatabase) -> usize {
+            db.list_projects(crate::models::ProjectFilter {
+                scope: "all".to_string(),
+                status: None,
+                tag: None,
+                keyword: None,
+                sort_by: None,
+            })
+            .unwrap()
+            .len()
+        }
+        let before = count_projects(&db);
+        assert!(before > 0);
+        fs::write(dir.join("attachments").join("keep.png"), b"KEEP").unwrap();
+
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+        // 结构不兼容的数据库（projects 缺必需列）应在替换前被拒绝，旧库完好
+        let bad_db_path = base.join("bad.db");
+        {
+            let conn = rusqlite::Connection::open(&bad_db_path).unwrap();
+            conn.execute_batch("CREATE TABLE projects (id TEXT PRIMARY KEY);")
+                .unwrap();
+        }
+        let bad_zip = base.join("bad.zip");
+        {
+            let mut zip = ZipWriter::new(File::create(&bad_zip).unwrap());
+            zip.start_file("archive.db", options).unwrap();
+            zip.write_all(&fs::read(&bad_db_path).unwrap()).unwrap();
+            zip.finish().unwrap();
+        }
+        assert!(import_backup_zip_from_path(&bad_zip, &dir, &db).is_err());
+        assert_eq!(count_projects(&db), before);
+        assert_eq!(
+            fs::read(dir.join("attachments").join("keep.png")).unwrap(),
+            b"KEEP"
+        );
+
+        // 拍平后重名的附件应被拒绝，旧库与旧附件完好
+        let good_zip = base.join("good.zip");
+        export_backup_zip_to_path(&dir, &good_zip, &db).unwrap();
+        let dup_zip = base.join("dup.zip");
+        {
+            let mut zip = ZipWriter::new(File::create(&dup_zip).unwrap());
+            zip.start_file("archive.db", options).unwrap();
+            zip.write_all(&fs::read(dir.join("archive.db")).unwrap())
+                .unwrap();
+            zip.start_file("attachments/a/pic.png", options).unwrap();
+            zip.write_all(b"ONE").unwrap();
+            zip.start_file("attachments/b/pic.png", options).unwrap();
+            zip.write_all(b"TWO").unwrap();
+            zip.finish().unwrap();
+        }
+        assert!(import_backup_zip_from_path(&dup_zip, &dir, &db).is_err());
+        assert!(!dir.join("attachments").join("pic.png").exists());
+        assert_eq!(count_projects(&db), before);
 
         let _ = fs::remove_dir_all(&base);
     }
