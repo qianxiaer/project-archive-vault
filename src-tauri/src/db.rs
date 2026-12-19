@@ -532,7 +532,7 @@ pub fn validate_import_database(db_path: &Path) -> Result<usize, String> {
     ];
     let missing: Vec<&str> = REQUIRED_COLUMNS
         .iter()
-        .filter(|c| !columns.contains(*c))
+        .filter(|c| !columns.contains(**c))
         .copied()
         .collect();
     if !missing.is_empty() {
